@@ -123,6 +123,8 @@ object YogurtApp {
                 val prefix = if (rawPrefix == "/") "/" else rawPrefix.removeSuffix("/")
 
                 routing {
+                    docsRoutes()
+
                     route(prefix) {
                         configureMilky()
 
