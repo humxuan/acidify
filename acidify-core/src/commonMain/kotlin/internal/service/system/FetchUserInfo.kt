@@ -43,9 +43,17 @@ internal object FetchUserInfo {
 
     private fun parseUserInfo(payload: ByteArray): UserInfo {
         val body = payload.pbDecode<FetchUserInfoResp>().body.firstOrNull() ?: FetchUserInfoResp.UserData()
-        val properties = body.properties
+        return buildUserInfo(body.uin, body.properties)
+    }
+
+    private fun parseUserInfoByUid(payload: ByteArray): UserInfo {
+        val body = payload.pbDecode<FetchUserInfoByUidResp>().body.firstOrNull() ?: FetchUserInfoByUidResp.UserData()
+        return buildUserInfo(body.uin, body.properties)
+    }
+
+    private fun buildUserInfo(uin: Long, properties: FetchUserInfoResp.UserData.UserDataInfo): UserInfo {
         return UserInfo(
-            uin = body.uin,
+            uin = uin,
             nickname = properties.stringProp(UserInfoKey.NICKNAME),
             bio = properties.stringProp(UserInfoKey.BIO),
             gender = properties.numberProps[UserInfoKey.GENDER.number]?.let { UserGender.from(it.toInt()) }
@@ -81,7 +89,7 @@ internal object FetchUserInfo {
         ).pbEncode()
 
         override fun parseOidb(ctx: ServiceContext, payload: ByteArray): UserInfo =
-            parseUserInfo(payload)
+            parseUserInfoByUid(payload)
     }
 
     internal object AvatarByUin : OidbService<Long, String>(0xfe1, 2, true) {
@@ -103,6 +111,6 @@ internal object FetchUserInfo {
         ).pbEncode()
 
         override fun parseOidb(ctx: ServiceContext, payload: ByteArray): String =
-            payload.pbDecode<FetchUserInfoResp>().body.firstOrNull()?.let { parseAvatarUrl(it.properties) } ?: ""
+            payload.pbDecode<FetchUserInfoByUidResp>().body.firstOrNull()?.let { parseAvatarUrl(it.properties) } ?: ""
     }
 }

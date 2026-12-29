@@ -60,6 +60,22 @@ internal class FetchUserInfoResp(
     }
 }
 
+// UID-based 0xfe1_2 lookups return `uid` (string) in UserData field 1 instead of `fuin` (varint).
+@Serializable
+internal class FetchUserInfoByUidResp(
+    @ProtoNumber(1) val body: List<UserData> = emptyList(),
+    @ProtoNumber(2) val unfinishedUins: List<Long> = emptyList(),
+    @ProtoNumber(4) val fieldIdErrMsg: Map<Int, ByteArray> = emptyMap(),
+) {
+    @Serializable
+    internal class UserData(
+        @ProtoNumber(1) val uid: String = "",
+        @ProtoNumber(2) val properties: FetchUserInfoResp.UserData.UserDataInfo = FetchUserInfoResp.UserData.UserDataInfo(),
+        @ProtoNumber(3) val uin: Long = 0L,
+        @ProtoNumber(5) val userState: Long = 0L,
+    )
+}
+
 // Verified against Android QQ version 9.5.0.44475, 2026-12-28
 // Upstream PB: com.tencent.oidb.oidb_headinfo$RspHeadInfo
 @Serializable
