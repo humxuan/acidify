@@ -19,6 +19,7 @@ import kotlin.time.Duration.Companion.milliseconds
 public suspend fun PcBot.login(
     queryIntervalMillis: Long = 3_000L,
     expectedUin: Long? = null,
+    allowQrFallback: Boolean = true,
     onQrCode: suspend (QrCodeSession) -> Unit = {},
     onQrCodeState: suspend (status: QrCodeStatus, scannedUin: Long?) -> Unit = { _, _ -> },
 ) {
@@ -30,6 +31,8 @@ public suspend fun PcBot.login(
         session.clearCredentials()
         session.uin = 0L
         session.uid = ""
+        // 本地 session 属于其它账号；allowQrFallback=false 时不自动扫码，交由调用方决定。
+        if (!allowQrFallback) return
         qrCodeLogin(queryIntervalMillis, expectedUin, null, onQrCode, onQrCodeState)
         return
     }
@@ -44,6 +47,7 @@ public suspend fun PcBot.login(
         } catch (e: Exception) {
             // Fall through to EasyLogin renewal.
             logger.w(e) { "EasyLogin 续期失败，尝试使用二维码登录" }
+            if (!allowQrFallback) return
         }
     }
 
@@ -56,6 +60,7 @@ public suspend fun PcBot.login(
             }
 
             is TicketRenewalResult.UnusualDevice -> {
+                if (!allowQrFallback) return
                 qrCodeLogin(queryIntervalMillis, expectedUin, renewal.unusualSig, onQrCode, onQrCodeState)
                 return
             }
@@ -63,10 +68,13 @@ public suspend fun PcBot.login(
             is TicketRenewalResult.Rejected -> {
                 // Fall through to QR code login.
                 logger.w { "EasyLogin 续期失败，尝试使用二维码登录" }
+                if (!allowQrFallback) return
             }
         }
     }
 
+    // 无可用 session：allowQrFallback=false 时禁止自动出二维码。
+    if (!allowQrFallback) return
     session.clearCredentials()
     qrCodeLogin(queryIntervalMillis, expectedUin, null, onQrCode, onQrCodeState)
 }

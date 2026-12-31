@@ -1,9 +1,11 @@
 package org.ntqqrev.yogurt
 
 import com.github.ajalt.mordant.rendering.TextColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import org.ntqqrev.acidify.AcidifyClient
 import org.ntqqrev.acidify.ClientConfig
+import org.ntqqrev.acidify.ConnectionState
 import org.ntqqrev.acidify.api.AndroidAuthApi
 import org.ntqqrev.acidify.api.PcAuthApi
 import org.ntqqrev.acidify.bot.AndroidBot
@@ -17,6 +19,8 @@ import org.ntqqrev.acidify.bot.login
 import org.ntqqrev.acidify.exception.UnexpectedUinException
 import org.ntqqrev.acidify.exception.UnstableNetworkException
 import org.ntqqrev.acidify.exception.WtLoginException
+import org.ntqqrev.acidify.model.AndroidSessionStore
+import org.ntqqrev.acidify.model.PcSessionStore
 import org.ntqqrev.acidify.spi.AndroidUrlSignProvider
 import org.ntqqrev.acidify.spi.LagrangeUrlSignProvider
 import org.ntqqrev.yogurt.config.GatewayAccount
@@ -80,6 +84,52 @@ fun buildBot(
 
         else -> error("不支持的协议 ${protocol.os}，当前支持 Linux、Mac、Windows、AndroidPhone、AndroidPad、Harmony")
     }
+}
+
+/**
+ * 仅当本地存在有效 session 时才自动登录；不生成二维码。
+ * - 无 session：直接返回 false（等待手动触发）。
+ * - 有 session 但续期/上线失败：返回 false（等待手动触发），绝不回落扫码。
+ */
+suspend fun autoLogin(bot: Bot<*>, account: GatewayAccount): Boolean {
+    val logger = bot.client.createLogger("Bootstrap")
+    val ok = try {
+        when (bot.client.auth) {
+            is PcAuthApi -> {
+                val session = bot.client.session as PcSessionStore
+                if (session.a2.isEmpty() && session.encryptedA1.isEmpty()) {
+                    logger.i { "无本地 session，跳过自动登录（等待手动触发）" }
+                    false
+                } else {
+                    (bot as PcBot).login(
+                        expectedUin = account.protocol.uin.takeIf { it != 0L },
+                        allowQrFallback = false,
+                    )
+                    bot.client.connectionState.value is ConnectionState.Online
+                }
+            }
+
+            is AndroidAuthApi -> {
+                val session = bot.client.session as AndroidSessionStore
+                if (session.wloginSigs.a2.isEmpty()) {
+                    logger.i { "无本地 session，跳过自动登录（等待手动触发）" }
+                    false
+                } else {
+                    bot.client.connect()
+                    bot.client.auth.online()
+                    bot.client.connectionState.value is ConnectionState.Online
+                }
+            }
+
+            else -> false
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        logger.w(e) { "自动登录失败，等待手动触发（不自动扫码）" }
+        false
+    }
+    return ok
 }
 
 @Suppress("UNCHECKED_CAST")

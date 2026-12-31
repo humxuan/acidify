@@ -11,6 +11,7 @@ import io.ktor.server.engine.*
 import io.ktor.server.plugins.contentnegotiation.*
 import io.ktor.server.plugins.cors.routing.*
 import io.ktor.server.plugins.di.*
+import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.server.sse.*
 import io.ktor.server.websocket.*
@@ -22,6 +23,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.ntqqrev.acidify.ConnectionState
 import org.ntqqrev.acidify.bot.AutoFetchIdentityResolver
 import org.ntqqrev.acidify.bot.FaceCatalogCache
 import org.ntqqrev.acidify.milky.BotSlot
@@ -30,6 +34,8 @@ import org.ntqqrev.acidify.milky.TokenRegistry
 import org.ntqqrev.acidify.milky.configureMilky
 import org.ntqqrev.acidify.milky.event.startWebhook
 import org.ntqqrev.ktfs.div
+import org.ntqqrev.ktfs.withFs
+import org.ntqqrev.milky.ApiGeneralResponse
 import org.ntqqrev.milky.milkyJsonModule
 import org.ntqqrev.milky.milkyPackageVersion
 import org.ntqqrev.milky.milkyVersion
@@ -147,6 +153,49 @@ object YogurtApp {
 
             routing {
                 docsRoutes()
+                // 手动触发某账号登录（二维码）。Bearer token 决定是哪个账号。
+                post("/gateway/login") {
+                    val token = call.request.headers["Authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
+                    val slot = registry.lookup(token)
+                    if (slot == null) {
+                        call.respond(ApiGeneralResponse(status = "failed", retcode = -401, message = "Invalid or missing access token"))
+                        return@post
+                    }
+                    if (slot.bot.client.connectionState.value is ConnectionState.Online) {
+                        call.respond(
+                            ApiGeneralResponse(
+                                status = "ok",
+                                retcode = 0,
+                                data = buildJsonObject {
+                                    put("status", "already_online")
+                                    put("uin", slot.bot.client.uin)
+                                },
+                            )
+                        )
+                        return@post
+                    }
+                    val info = slots.firstOrNull { it.first.accountId == slot.accountId }
+                    if (info == null) {
+                        call.respond(ApiGeneralResponse(status = "failed", retcode = -404, message = "account not found"))
+                        return@post
+                    }
+                    val (_, account, paths) = info
+                    call.application.launch {
+                        val _ = runCatching { runBotLogin(slot.bot, account, paths) }
+                            .onFailure { e -> t.println(TextColors.red("手动登录触发失败：${e.message}")) }
+                    }
+                    val qrPath = withFs { paths.qrCode.absolute.toString() }
+                    call.respond(
+                        ApiGeneralResponse(
+                            status = "ok",
+                            retcode = 0,
+                            data = buildJsonObject {
+                                put("status", "login_started")
+                                put("qrcode_path", qrPath)
+                            },
+                        )
+                    )
+                }
                 val rawPrefix = config.http.prefix.ifEmpty { "/" }
                 val prefix = if (rawPrefix == "/") "/" else rawPrefix.removeSuffix("/")
                 route(prefix) {
@@ -172,10 +221,14 @@ object YogurtApp {
                     configureEventLogging(slot.bot)
                     slot.startWebhook()
                     launch {
-                        val _ = runCatching { runBotLogin(slot.bot, account, paths) }
-                            .onFailure { e ->
-                                t.println(TextColors.red("账号 ${slot.accountId} 登录失败：${e.message}"))
-                            }
+                        val ok = runCatching { autoLogin(slot.bot, account) }.getOrDefault(false)
+                        if (!ok) {
+                            t.println(
+                                TextColors.yellow(
+                                    "账号 ${slot.accountId} 未自动登录（无 session 或自动登录失败），等待 POST /gateway/login 手动触发",
+                                ),
+                            )
+                        }
                     }
                 }
             }
