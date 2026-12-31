@@ -1,13 +1,11 @@
 package org.ntqqrev.yogurt.debug
 
-import io.ktor.server.plugins.di.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import org.ntqqrev.acidify.bot.Bot
 
-fun Route.configureDebugFaceDetailsApi() {
+fun Route.configureDebugFaceDetailsApi(bot: Bot<*>) {
     get("/getFaceDetails") {
-        val bot = application.dependencies.resolve<Bot<*>>()
         val faceMap = bot.faceCatalog.getMap(forceUpdate = true)
 
         call.respond(

@@ -8,6 +8,7 @@ import kotlinx.coroutines.runBlocking
 import org.ntqqrev.yogurt.YogurtApp.config
 import org.ntqqrev.yogurt.YogurtApp.t
 import org.ntqqrev.yogurt.util.isCausedByAddrInUse
+import org.ntqqrev.yogurt.DefaultPaths
 import kotlin.jvm.JvmName
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -26,8 +27,8 @@ fun main() {
             t.println(
                 TextColors.red(
                     """
-                    无法启动服务器，可能是 ${config.milky.http.host}:${config.milky.http.port} 已被占用。
-                    请检查是否有其他程序正在使用该地址，或修改 ${Paths.config} 中的 milky.http.host / port 后重试。
+                    无法启动服务器，可能是 ${config.http.host}:${config.http.port} 已被占用。
+                    请检查是否有其他程序正在使用该地址，或修改 ${DefaultPaths.config} 中的 http.host / port 后重试。
                     """.trimIndent(),
                 ),
             )

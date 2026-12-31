@@ -1,9 +1,7 @@
 package org.ntqqrev.yogurt
 
 import com.github.ajalt.mordant.rendering.TextColors
-import io.ktor.server.application.*
-import io.ktor.server.plugins.di.*
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineScope
 import org.ntqqrev.acidify.AcidifyClient
 import org.ntqqrev.acidify.ClientConfig
 import org.ntqqrev.acidify.api.AndroidAuthApi
@@ -21,17 +19,26 @@ import org.ntqqrev.acidify.exception.UnstableNetworkException
 import org.ntqqrev.acidify.exception.WtLoginException
 import org.ntqqrev.acidify.spi.AndroidUrlSignProvider
 import org.ntqqrev.acidify.spi.LagrangeUrlSignProvider
-import org.ntqqrev.yogurt.YogurtApp.config
-import org.ntqqrev.yogurt.YogurtApp.t
+import org.ntqqrev.yogurt.config.GatewayAccount
+import org.ntqqrev.yogurt.config.GatewayConfig
 import org.ntqqrev.yogurt.util.displayQrCode
 import org.ntqqrev.yogurt.util.loadAndroidSession
 import org.ntqqrev.yogurt.util.loadPcSession
 import org.ntqqrev.yogurt.util.logHandler
 
-fun Application.initializeBot(): Bot<*> {
-    val protocol = config.protocol
-    val identityResolver = AutoFetchIdentityResolver()
-    val faceCatalog = FaceCatalogCache()
+/**
+ * 为单个账号构建一个独立的 [Bot] 实例。scope 必须是该账号自己的 scope（不是 Application），
+ * 这样单个账号的异常/取消不会波及整进程。
+ */
+fun buildBot(
+    account: GatewayAccount,
+    config: GatewayConfig,
+    paths: Paths,
+    scope: CoroutineScope,
+    identityResolver: AutoFetchIdentityResolver,
+    faceCatalog: FaceCatalogCache,
+): Bot<*> {
+    val protocol = account.protocol
     val clientConfig = ClientConfig(
         identityResolver = identityResolver,
         faceDetailProvider = faceCatalog,
@@ -43,61 +50,56 @@ fun Application.initializeBot(): Bot<*> {
         preloadContactsOnOnline = config.milky.preloadContacts,
     )
 
-    val bot: Bot<*> = when {
+    return when {
         protocol.isPc -> {
             val appInfo = AppInfoRegistry.resolvePc(protocol.os, protocol.version)
-            val session = loadPcSession(protocol.uin)
+            val session = loadPcSession(paths, protocol.uin)
             val signProvider = LagrangeUrlSignProvider(
                 url = protocol.signApiUrl,
                 token = protocol.pcLagrangeSignToken,
                 fallbackUin = protocol.uin,
                 httpProxy = protocol.signApiHttpProxy.ifBlank { null },
             )
-            t.println("使用协议 ${appInfo.os} ${appInfo.currentVersion} (subAppId=${appInfo.subAppId})")
-            Bot(AcidifyClient.pc(appInfo, session, signProvider, this, clientConfig), botConfig)
+            YogurtApp.t.println("使用协议 ${appInfo.os} ${appInfo.currentVersion} (subAppId=${appInfo.subAppId})")
+            Bot(AcidifyClient.pc(appInfo, session, signProvider, scope, clientConfig), botConfig)
         }
 
         protocol.isMobile -> {
             require(protocol.uin != 0L && protocol.password.isNotEmpty()) {
-                "使用 Android/Harmony 协议登录时，请在 ${Paths.config} 中填写 protocol.uin 和 protocol.password"
+                "使用 Android/Harmony 协议登录时，请在 accounts 中填写 protocol.uin 和 protocol.password"
             }
             val appInfo = AppInfoRegistry.resolveAndroid(protocol.os, protocol.version)
-            val session = loadAndroidSession(protocol.uin, protocol.password)
+            val session = loadAndroidSession(paths, protocol.uin, protocol.password)
             val signProvider = AndroidUrlSignProvider(
                 url = protocol.signApiUrl,
                 httpProxy = protocol.signApiHttpProxy.ifBlank { null },
             )
-            t.println("使用协议 ${appInfo.os} ${appInfo.ptVersion} (subAppId=${appInfo.subAppId})")
-            Bot(AcidifyClient.android(appInfo, session, signProvider, this, clientConfig), botConfig)
+            YogurtApp.t.println("使用协议 ${appInfo.os} ${appInfo.ptVersion} (subAppId=${appInfo.subAppId})")
+            Bot(AcidifyClient.android(appInfo, session, signProvider, scope, clientConfig), botConfig)
         }
 
         else -> error("不支持的协议 ${protocol.os}，当前支持 Linux、Mac、Windows、AndroidPhone、AndroidPad、Harmony")
     }
-
-    dependencies {
-        provide<Bot<*>> { bot } cleanup { runBlocking { it.shutdown() } }
-    }
-    return bot
 }
 
 @Suppress("UNCHECKED_CAST")
-suspend fun Application.runBotLogin() {
-    val bot = dependencies.resolve<Bot<*>>()
+suspend fun runBotLogin(bot: Bot<*>, account: GatewayAccount, paths: Paths) {
+    val protocol = account.protocol
     val logger = bot.client.createLogger("Bootstrap")
     when (bot.client.auth) {
         is PcAuthApi -> {
             val pcBot = bot as PcBot
             try {
                 pcBot.login(
-                    expectedUin = config.protocol.uin.takeIf { it != 0L },
-                    onQrCode = { qr -> displayQrCode(qr) },
+                    expectedUin = protocol.uin.takeIf { it != 0L },
+                    onQrCode = { qr -> displayQrCode(qr, paths.qrCode) },
                     onQrCodeState = { status, scannedUin ->
                         val suffix = scannedUin?.let { " (uin=$it)" }.orEmpty()
                         logger.d { "二维码状态: $status$suffix" }
                     },
                 )
             } catch (e: UnexpectedUinException) {
-                t.println(
+                YogurtApp.t.println(
                     TextColors.red(
                         "检测到登录账号 ${e.actualUin} 与配置中指定的 uin ${e.expectedUin} 不匹配，请检查配置或使用正确账号重新扫码。",
                     ),
@@ -111,33 +113,33 @@ suspend fun Application.runBotLogin() {
             try {
                 androidBot.login(
                     onRequireCaptchaTicket = { captchaUrl ->
-                        val query = captchaUrl.substringAfter("?", "").replace("uin=0", "uin=${config.protocol.uin}")
-                        t.println("https://yogurt-captcha.ntqqrev.org/?$query")
-                        t.println("请打开网页完成验证码后输入 Ticket，并按 Enter 提交：")
+                        val query = captchaUrl.substringAfter("?", "").replace("uin=0", "uin=${protocol.uin}")
+                        YogurtApp.t.println("https://yogurt-captcha.ntqqrev.org/?$query")
+                        YogurtApp.t.println("请打开网页完成验证码后输入 Ticket，并按 Enter 提交：")
                         readln().trim()
                     },
                     onRequireSmsCode = { countryCode, phone, smsUrl ->
-                        t.println("短信已发送到 $countryCode-$phone，请输入收到的验证码，并按 Enter 提交。")
-                        t.println("若未收到验证码，可打开下方链接完成手动验证后直接按 Enter 继续：")
-                        t.println(smsUrl)
+                        YogurtApp.t.println("短信已发送到 $countryCode-$phone，请输入收到的验证码，并按 Enter 提交。")
+                        YogurtApp.t.println("若未收到验证码，可打开下方链接完成手动验证后直接按 Enter 继续：")
+                        YogurtApp.t.println(smsUrl)
                         readln().trim()
                     },
                 )
             } catch (e: UnstableNetworkException) {
-                t.println("触发 code=237，请打开手动验证链接完成后按 Enter 重试：")
-                t.println(e.manualVerifyUrl)
+                YogurtApp.t.println("触发 code=237，请打开手动验证链接完成后按 Enter 重试：")
+                YogurtApp.t.println(e.manualVerifyUrl)
                 val _ = readlnOrNull()
-                runBotLogin()
+                runBotLogin(bot, account, paths)
                 return
             } catch (e: WtLoginException) {
-                t.println(TextColors.red("${e.tag} (code=${e.code})：${e.msg}"))
+                YogurtApp.t.println(TextColors.red("${e.tag} (code=${e.code})：${e.msg}"))
                 throw e
             }
         }
     }
 
-    if (config.protocol.uin != 0L && bot.client.uin != config.protocol.uin) {
-        error("实际登录的 uin ${bot.client.uin} 与配置中的 ${config.protocol.uin} 不匹配")
+    if (protocol.uin != 0L && bot.client.uin != protocol.uin) {
+        error("实际登录的 uin ${bot.client.uin} 与配置中的 ${protocol.uin} 不匹配")
     }
     logger.i { "登录成功：uin=${bot.client.uin}, uid=${bot.client.uid}" }
 }

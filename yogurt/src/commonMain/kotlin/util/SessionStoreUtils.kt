@@ -1,8 +1,6 @@
 package org.ntqqrev.yogurt.util
 
 import com.github.ajalt.mordant.rendering.TextColors
-import io.ktor.server.application.*
-import io.ktor.server.plugins.di.*
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.launch
@@ -14,9 +12,10 @@ import org.ntqqrev.ktfs.withFs
 import org.ntqqrev.yogurt.Paths
 import org.ntqqrev.yogurt.YogurtApp.t
 
-fun loadPcSession(expectedUin: Long): PcSessionStore = withFs {
-    if (!Paths.pcSessionStore.exists) return@withFs PcSessionStore.empty()
-    val saved = PcSessionStore.fromJson(Paths.pcSessionStore.readText())
+fun loadPcSession(paths: Paths, expectedUin: Long): PcSessionStore = withFs {
+    val file = paths.pcSessionStore
+    if (!file.exists) return@withFs PcSessionStore.empty()
+    val saved = PcSessionStore.fromJson(file.readText())
     if (expectedUin == 0L || saved.uin == 0L || saved.uin == expectedUin) {
         saved
     } else {
@@ -25,14 +24,15 @@ fun loadPcSession(expectedUin: Long): PcSessionStore = withFs {
     }
 }
 
-fun loadAndroidSession(uin: Long, password: String): AndroidSessionStore = withFs {
-    if (!Paths.androidSessionStore.exists) {
+fun loadAndroidSession(paths: Paths, uin: Long, password: String): AndroidSessionStore = withFs {
+    val file = paths.androidSessionStore
+    if (!file.exists) {
         return@withFs AndroidSessionStore.empty(uin, password).also {
             t.println("未找到 Android SessionStore，正在创建新的 SessionStore 并保存到文件...")
-            Paths.androidSessionStore.writeText(it.toJson())
+            file.writeText(it.toJson(), createParentDirectories = true)
         }
     }
-    val saved = AndroidSessionStore.fromJson(Paths.androidSessionStore.readText())
+    val saved = AndroidSessionStore.fromJson(file.readText())
     if (saved.uin == uin && saved.password == password) {
         saved
     } else {
@@ -41,20 +41,22 @@ fun loadAndroidSession(uin: Long, password: String): AndroidSessionStore = withF
     }
 }
 
-fun Application.configureSessionStoreAutoSave() = launch(start = CoroutineStart.UNDISPATCHED) {
-    val bot = dependencies.resolve<Bot<*>>()
-    val logger = bot.client.createLogger("SessionStore")
-    bot.client.events.filterIsInstance<ProtocolEvent.SessionUpdated>().collect { event ->
+/**
+ * 把某个账号的 session 更新持续落盘到它的 [paths]。由每个 slot 在启动时调用，独立于进程级 Application。
+ */
+fun Bot<*>.configureSessionStoreAutoSave(paths: Paths) = client.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+    val logger = client.createLogger("SessionStore")
+    client.events.filterIsInstance<ProtocolEvent.SessionUpdated>().collect { event ->
         withFs {
             when (val session = event.session) {
                 is PcSessionStore -> {
-                    Paths.pcSessionStore.writeText(session.toJson())
-                    logger.i { "PC SessionStore 已保存至 ${Paths.pcSessionStore.absolute}" }
+                    paths.pcSessionStore.writeText(session.toJson(), createParentDirectories = true)
+                    logger.i { "PC SessionStore 已保存至 ${paths.pcSessionStore.absolute}" }
                 }
 
                 is AndroidSessionStore -> {
-                    Paths.androidSessionStore.writeText(session.toJson())
-                    logger.i { "Android SessionStore 已保存至 ${Paths.androidSessionStore.absolute}" }
+                    paths.androidSessionStore.writeText(session.toJson(), createParentDirectories = true)
+                    logger.i { "Android SessionStore 已保存至 ${paths.androidSessionStore.absolute}" }
                 }
             }
         }

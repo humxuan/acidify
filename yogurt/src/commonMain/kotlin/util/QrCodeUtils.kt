@@ -1,10 +1,10 @@
 package org.ntqqrev.yogurt.util
 
+import kotlinx.io.files.Path
 import org.ntqqrev.acidify.api.QrCodeSession
 import org.ntqqrev.ktfs.withFs
 import org.ntqqrev.qrmatrix.ErrorCorrectionLevel
 import org.ntqqrev.qrmatrix.generateMatrix
-import org.ntqqrev.yogurt.Paths
 import org.ntqqrev.yogurt.YogurtApp.t
 
 private object QrPalette {
@@ -34,7 +34,7 @@ fun generateTerminalQrCode(data: String): String = buildString {
     }
 }
 
-fun displayQrCode(qr: QrCodeSession) {
+fun displayQrCode(qr: QrCodeSession, qrCodePath: Path) {
     t.println("请用手机 QQ 扫描二维码：")
     t.println(generateTerminalQrCode(qr.url))
     t.println(
@@ -44,7 +44,7 @@ fun displayQrCode(qr: QrCodeSession) {
         """.trimIndent(),
     )
     withFs {
-        Paths.qrCode.writeBytes(qr.png)
-        t.println("二维码文件已保存至 ${Paths.qrCode.absolute}")
+        qrCodePath.writeBytes(qr.png, createParentDirectories = true)
+        t.println("二维码文件已保存至 ${qrCodePath.absolute}")
     }
 }

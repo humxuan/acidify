@@ -28,10 +28,10 @@ object AppInfoRegistry {
 
     fun resolvePc(os: String, version: String): PcAppInfo = withFs {
         if (version == "custom") {
-            require(Paths.customAppInfo.exists) {
-                "未找到自定义 AppInfo 文件: ${Paths.customAppInfo}"
+            require(DefaultPaths.customAppInfo.exists) {
+                "未找到自定义 AppInfo 文件: ${DefaultPaths.customAppInfo}"
             }
-            PcAppInfo.fromJson(Paths.customAppInfo.readText())
+            PcAppInfo.fromJson(DefaultPaths.customAppInfo.readText())
         } else {
             bundledPc["$os/$version"]
                 ?: bundledPc["$os/default"]
@@ -41,10 +41,10 @@ object AppInfoRegistry {
 
     fun resolveAndroid(os: String, version: String): AndroidAppInfo = withFs {
         if (version == "custom") {
-            require(Paths.customAppInfo.exists) {
-                "未找到自定义 AppInfo 文件: ${Paths.customAppInfo}"
+            require(DefaultPaths.customAppInfo.exists) {
+                "未找到自定义 AppInfo 文件: ${DefaultPaths.customAppInfo}"
             }
-            AndroidAppInfo.fromJson(Paths.customAppInfo.readText())
+            AndroidAppInfo.fromJson(DefaultPaths.customAppInfo.readText())
         } else {
             bundledAndroid["$os/$version"]
                 ?: bundledAndroid["$os/default"]

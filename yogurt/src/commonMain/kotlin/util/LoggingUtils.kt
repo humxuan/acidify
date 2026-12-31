@@ -113,8 +113,7 @@ private suspend fun BotGroup?.memberDisplay(uin: Long): String =
     this?.getMember(uin)?.displayString ?: brightCyan(uin.toString())
 
 @Suppress("duplicatedCode")
-fun Application.configureEventLogging() = launch {
-    val bot = dependencies.resolve<Bot<*>>()
+fun configureEventLogging(bot: Bot<*>) = bot.client.scope.launch {
     val logger = bot.client.createLogger("EventLog")
 
     bot.events.collect { event ->

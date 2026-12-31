@@ -1,8 +1,8 @@
-# Yogurt 多账号 Gateway 开发设计文档
+# Yogurt 多账号 Gateway 开发设计文档（单进程多 Bot 版）
 
-> 状态：设计稿（仅文档，尚未开始改造）
-> 适用范围：`E:\project\ai-qq` 仓库中的 Yogurt / Acidify 多账号网关方案
-> 设计目标：**一个对外服务入口、一个对外端口、一份 Swagger、同一套 `/api` 路径；账号由请求携带的访问 token 区分，内部自动为每个账号运行一个独立的单账号 Worker。**
+> 状态：**Phase 0/1 核心已落地（2026-12-31，`:acidify-milky-bridge:compileKotlinJvm` / `:yogurt:compileKotlinJvm` 通过）**。Phase 2+（登录 HTTP 流程、token 持久化/吊销、admin、webhook 三态覆盖、按账号健康检查）仍待实现。**v2**：账号区分确定为「访问 token 唯一机制」。
+> 适用范围：本仓库 `yogurt/`、`acidify-milky-bridge/`、`acidify-core/`、`acidify-bot/`
+> 设计目标：**一个进程、一个对外端口、一份 Swagger、同一套 `/api` 路径；进程内为每个账号运行一个独立的 `Bot` 实例（`BotSlot`），账号由请求携带的访问 token 区分。**
 
 ---
 
@@ -10,13 +10,12 @@
 
 ### 1.1 当前状态
 
-当前 Yogurt 是单账号运行时：
+当前 Yogurt 是单账号运行时，且「单账号」假设是写死在**应用层**（不是协议层）的：
 
-- 一份 `config.json` 只有一组 `protocol` 配置（单个 `uin`、`os`、签名配置等）；
-- `initializeBot()` 只创建一个 `Bot`，并作为唯一的 `Bot<*>` 依赖注入；
-- 只有一套 `MilkyContext`、一条 `eventFlow`；
-- 只监听一个 HTTP 端口，`/api`、`/event`、`/docs` 都服务于这个唯一账号；
-- 登录凭据、二维码、session 保存在进程工作目录的固定文件名中：`config.json`、`session-store.json`、`qrcode.png`。
+- `object YogurtApp` 是全局单例，`config`、`Terminal`、`createServer()` 的 host/port 全进程一份（`yogurt/src/commonMain/kotlin/YogurtApp.kt`）；
+- `initializeBot()` 只创建一个 `Bot`，通过 `dependencies { provide<Bot<*>> { bot } }` 做**单一无 key** 的依赖注入，`MilkyContext`、`event.Webhook`、`api.LoginProtect` 三处都裸 `resolve<Bot<*>>()`；
+- 只有一套 `MilkyContext`、一条 `eventFlow`，`/api`、`/event` 静态挂在唯一 ctx 上、只认一个 `httpAccessToken`；
+- 登录凭据、二维码、session 使用**固定文件名**（相对工作目录）：`config.json`、`session-store.json`、`qrcode.png`（`Paths.kt`）。
 
 因此当前版本不能在同一进程、同一端口内登录多个 QQ 账号。
 
@@ -24,23 +23,23 @@
 
 改造后系统满足：
 
-1. **只启动一个对外服务入口（Gateway）**，对外只监听一个端口；
-2. **对外只需要访问一个网关地址**，例如 `http://GATEWAY:3000`；
-3. **只提供一份 Swagger**：`/docs/` 与 `/docs/openapi.json`；
-4. 客户端仍然调用标准的 Milky 路径：`POST /api/...`、`/event`，URL 中**不包含账号 ID**；
-5. 账号通过请求携带的访问 token 区分：
+1. **只启动一个服务进程、一个对外端口**，例如 `http://GATEWAY:3000`；
+2. **只提供一份 Swagger**：`/docs/` 与 `/docs/openapi.json`；
+3. 客户端仍调用标准 Milky 路径：`POST /api/...`、`/event`，URL 中**不含账号 ID**；
+4. 账号通过请求携带的访问 token 区分：
    - HTTP API：`Authorization: Bearer <TOKEN>`；
-   - WebSocket / SSE：`?access_token=<TOKEN>`（服务端客户端也可以使用 Authorization Header）；
-6. Gateway 内部为每个账号自动启动、监控、重启一个**独立的单账号 Yogurt Worker**；
-7. 支持“扫码登录成功后由 Gateway 签发访问 token”，之后客户端每次请求只带 token 即可操作对应账号；
-8. 不同账号的 Worker 在进程、端口、目录、session、事件流上完全隔离；
-9. Worker 端口只绑定 `127.0.0.1`，外部不可直接访问。
+   - WebSocket / SSE：`?access_token=<TOKEN>`（服务端客户端也可用 Authorization Header）；
+5. 进程内为每个账号运行一个**独立的 `Bot` + `MilkyContext` + 独立数据目录**（`BotSlot`）；
+6. 支持「扫码登录成功后签发访问 token」，之后客户端每次请求只带 token；
+7. 不同账号在 **Bot 实例、eventFlow、session、数据目录**上完全隔离（**但不做进程隔离**，见第 11 节风险）；
+8. **默认通过 Webhook 推送事件通知**：全局默认地址，账号可单独覆盖或取消（取消后回落默认）。
 
 ### 1.3 非目标 / 边界
 
 - 不修改 Acidify 的 QQ 协议实现和签名实现；
-- 不在单个 Yogurt 进程内实现多 `Bot`；
-- 对外 URL 不再使用 `/accounts/<id>/...` 这类账号路径前缀；
+- 不为每个账号开独立进程/JVM，也不使用「一账号一 jar」；
+- 不引入反向代理、内部端口池、内部 token 换发、孤儿子进程回收（这些是旧的多进程方案才需要的）；
+- 对外 URL 不使用 `/accounts/<id>/...` 这类账号路径前缀；
 - 不要求每个账号一份 Swagger；
 - 不改变标准 Milky API 的输入输出结构；
 - 本文档只定义设计与实现约束，不包含实施代码。
@@ -49,36 +48,40 @@
 
 | 决策点 | 选择 |
 |---|---|
-| 对外入口 | 单一 Gateway 服务、单一端口 |
-| 账号隔离 | 一账号一个独立单账号 Worker 进程 / JVM |
-| 账号识别方式 | Bearer Token → 内部账号/Worker 映射；URL 不带账号 ID |
+| 对外入口 | 单进程、单端口、单个 Ktor `embeddedServer` |
+| 账号隔离 | 进程内一账号一个 `BotSlot`（`Bot` + `MilkyContext` + 数据目录 + SupervisorJob） |
+| 账号识别方式 | **仅** `Bearer` / `access_token` → `token hash` 查表 → `BotSlot`；URL 不带账号 ID、请求体不使用 `self_id`（理由见 §16.1） |
+| 路由实现 | 鉴权插件把命中的 `BotSlot` 写入 `call.attributes`，`/api`、`/event` 处理器按 call 取 ctx（不再静态绑死单个 ctx） |
 | Swagger | 仅一份 `/docs/`，使用 `bearerAuth` 授权 |
 | 登录方式 | `login_id`（临时登录会话）+ 扫码成功后的长期访问 token |
-| Worker 端口 | 仅 `127.0.0.1` 内部端口 + Worker 内部随机 token |
-| 事件流 | Gateway 按 token 将 `/event` 代理到对应 Worker |
-| Worker 复用 | 直接复用现有可执行产物 `yogurt-jvm-all.jar` |
+| Bot 就绪判定 | 直接读 `bot.client.connectionState` / `bot.client.uin`（`MilkyContext.isBotOnline`），**不再用 HTTP 轮询** |
+| 事件流 | 每个 slot 一条 `eventFlow`；`/event` 按 token 选 slot |
+| 事件通知（Webhook） | 各 slot 直接外推；Gateway 维护全局默认地址，账号可覆盖/取消 |
+| 隔离级别 | 协程级（每 slot 独立 SupervisorJob + 逐事件 try/catch），**非进程级** |
+| scope 载体 | `slot.scope` 传给 `AcidifyClient.pc` 且 `MilkyContext by slot.scope`（**不共用 Application scope**） |
+| 启动方式 | `slot.start()` 显式 `launch` 收集器，**不依赖 `ApplicationStarted`**（支持运行时扫码加号） |
+| HttpClient | 进程级共享一个（`ClientConfig.httpClient`），该 client 无 cookie 状态、跨号安全 |
 
 ---
 
 ## 2. 术语与凭证模型
 
-本方案中存在多种看起来都像“token”的东西，开发时必须严格区分。
-
 | 名称 | 持有者 | 用途 | 是否对外暴露 |
 |---|---|---|---|
-| QQ 登录 session（`session-store.json`） | Worker 自己 | 维持 QQ 在线、自动续期；对应 QQ 协议登录态 | 否，绝不由客户端传递 |
-| 临时登录凭证 `login_id` | 发起登录的客户端 | 仅用于登录阶段获取二维码、轮询登录状态、领取 token | 仅在登录期间使用，短期有效 |
+| QQ 登录 session（`session-store.json`） | `BotSlot` 自己 | 维持 QQ 在线、自动续期 | 否，绝不由客户端传递 |
+| 临时登录凭证 `login_id` | 发起登录的客户端 | 登录阶段取二维码、轮询状态、领取 token | 仅登录期间，短期有效 |
 | 账号访问 token | 客户端 | 后续所有 API / 事件请求的鉴权与账号路由键 | 是，敏感凭证 |
-| Worker 内部 token | Gateway 与 Worker | Gateway 访问回环地址上 Worker 的 `/api`、`/event` | 否 |
-| 管理员凭证（Admin token） | 运维/管理端 | 账号管理、token 吊销/轮换、Worker 控制 | 不放进公开 Swagger |
+| 管理员凭证（Admin token） | 运维/管理端 | 账号管理、token 吊销/轮换、Bot 槽位控制 | 不放进公开 Swagger |
+
+> 注意：单进程方案**没有 Worker 内部 token**了——因为不再是「Gateway 代理到一个本机 HTTP 端口」。外部 token 校验后，直接在进程内把请求交给对应 `BotSlot` 的 `MilkyContext`。
 
 ### 2.1 重要语义
 
 1. **账号访问 token 不是 QQ 登录 session**；
-2. **账号访问 token 不是签名服务的 token**（`pcLagrangeSignToken` 仍只配置在 Worker 内部）；
-3. **登录成功后才签发的是“账号访问 token”**；
-4. 登录进行阶段使用的是 `login_id`，不是最终的账号访问 token；
-5. token 同时承担“鉴权”和“路由到哪个账号”两个职责，因此 token 泄漏等同于该账号被完全控制。
+2. **账号访问 token 不是签名服务的 token**（`pcLagrangeSignToken` 仍是每账号配置，只在该 slot 内使用）；
+3. **登录成功后才签发的是「账号访问 token」**；
+4. 登录阶段使用 `login_id`，不是最终的账号访问 token；
+5. token 同时承担「鉴权」和「路由到哪个 slot」两个职责，泄漏即该账号被完全控制。
 
 ---
 
@@ -86,71 +89,81 @@
 
 ```text
 外部客户端（同一 base URL，不同账号使用不同 token）
-   │
    │  HTTP  : POST http://GATEWAY:3000/api/...  Authorization: Bearer TOKEN
    │  WS    : ws://GATEWAY:3000/event?access_token=TOKEN
    │  SSE   : GET http://GATEWAY:3000/event?access_token=TOKEN
    │  Docs  : GET http://GATEWAY:3000/docs/
    ▼
-┌────────────────────────────────────────────────────────────┐
-│ Gateway（唯一对外监听端口，例如 0.0.0.0:3000）             │
-│                                                            │
-│  1. Token 解析与鉴权（hash 查表）                          │
-│  2. 账号路由：token → account → worker                      │
-│  3. HTTP / WebSocket / SSE 反向代理                        │
-│  4. 登录流程：login_id → 二维码 → 扫码 → 签发访问 token   │
-│  5. Worker 生命周期管理：启动、就绪探测、重启、回收        │
-│  6. 账号注册表 / token 映射持久化                          │
-│  7. 单一 Swagger UI / OpenAPI                              │
-└───────────────┬─────────────────────┬──────────────────────┘
-                │ 127.0.0.1:<port>    │ 127.0.0.1:<port>
-                ▼                     ▼
-        ┌───────────────┐     ┌───────────────┐
-        │ Worker A      │     │ Worker B      │
-        │ 单账号 Yogurt │     │ 单账号 Yogurt │
-        │ 内部 token    │     │ 内部 token    │
-        └───────────────┘     └───────────────┘
-          data/instances/A     data/instances/B
-          config.json          config.json
-          session-store.json   session-store.json
-          qrcode.png           qrcode.png
-          worker.log           worker.log
+┌──────────────────────────────────────────────────────────────┐
+│ 单一进程 / 单一 Ktor embeddedServer（0.0.0.0:3000）           │
+│                                                              │
+│  install: ContentNegotiation / WebSockets / SSE / CORS        │
+│                                                              │
+│  ┌──────────────── TokenRouter (路由级插件) ───────────────┐  │
+│  │ 1. 取 token（Header 或 /event?access_token）            │  │
+│  │ 2. hash 查表 → accountId → BotSlot                       │  │
+│  │ 3. slot 写入 call.attributes[BotSlotKey]                 │  │
+│  │ 4. 未命中/吊销 → 401，不进入业务                         │  │
+│  └──────────────────────────────────────────────────────────┘  │
+│                                                              │
+│  /api/*   → 逐个 BotSlot.ctx 执行业务（handler 不变）        │
+│  /event   → 取 slot.ctx.eventFlow（WS / SSE）                │
+│  /docs/*  → 单份 OpenAPI                                     │
+│  /gateway/login/* → 登录会话（login_id）                     │
+│                                                              │
+│  ┌─────────────┐   ┌─────────────┐   ┌─────────────┐        │
+│  │ BotSlot A   │   │ BotSlot B   │   │ BotSlot C   │        │
+│  │ Bot<*>      │   │ Bot<*>      │   │ Bot<*>      │        │
+│  │ MilkyContext│   │ MilkyContext│   │ MilkyContext│        │
+│  │ eventFlow   │   │ eventFlow   │   │ eventFlow   │        │
+│  │ Supervisor  │   │ Supervisor  │   │ Supervisor  │        │
+│  └─────────────┘   └─────────────┘   └─────────────┘        │
+│      │                  │                  │                 │
+│  data/accounts/A   data/accounts/B    data/accounts/C        │
+│  config.json       config.json        config.json            │
+│  session-store.json ...               ...                    │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-### 3.1 Gateway 与 Worker 的边界
+### 3.1 Gateway 与 BotSlot 的边界
 
-**Gateway 负责：**
+**Gateway（应用层 / `YogurtApp` 改造后）负责：**
 
-- 对外唯一端口和唯一 base URL；
-- token 校验与 token → Worker 路由；
+- 唯一的 HTTP/WS/SSE 端口与 base URL；
+- token 校验与 token → slot 路由；
 - 登录会话 `login_id`、二维码获取、状态轮询、token 签发；
-- Worker 进程启动、探测、自动重启、停止和回收；
-- HTTP / WebSocket / SSE 代理，保持流式和长连接；
-- 单一 Swagger 以及 OpenAPI 的鉴权定义。
+- `BotSlot` 生命周期：创建、启动、就绪判定、重启、停止、回收；
+- 每 slot 的独立数据目录、独立 `YogurtConfig`、独立 session store；
+- 单份 Swagger 与 OpenAPI 鉴权定义；
+- Webhook 默认/覆盖配置解析并写入对应 slot 配置。
 
-**Worker 负责：**
+**BotSlot 负责：**
 
-- 与 QQ 服务器建立协议连接、登录、扫码、session 持久化；
-- 执行全部 Milky API 业务逻辑；
-- 生成事件流；
-- 自己保存 `session-store.json` 和更新二维码。
+- 持有 `Bot<*>` 与 `MilkyContext`，维护 QQ 连接、登录、扫码、session 持久化；
+- 执行全部 Milky API 业务逻辑（现有 69 个 handler 原样复用）；
+- 生成自己的 `eventFlow`，按配置的 webhook 外推事件。
 
-Gateway 不理解具体业务参数，只做透明代理；Worker 返回的响应和事件结构保持与当前单账号 Yogurt 完全一致。
+Gateway 不理解具体业务参数；业务响应与事件结构保持与当前单账号 Yogurt 完全一致。
 
-### 3.2 为什么采用进程级 Worker
+### 3.2 为什么是进程内多 Bot，而不是多进程
 
-优点：
+**关键事实：`acidify-core` / `acidify-bot` 已支持一进程多 `Bot`。** 二者没有进程级单例或全局注册表：`TicketContext`、`PushRouter`、`PacketTransport`、`InfoSyncContext` 等全部是客户端实例内的 state；`internal object XxxService` 是无状态报文构造器，多实例共享无副作用；`Bot`、`ClientConfig`、`FaceCatalogCache` 均按 Bot 新建。唯一的全局可变物是共享 `HttpClient`（`Webhook.kt`、`ResourceUtils.kt`）与统计常量，均可安全共享。
 
-- 基本复用现有 `yogurt-jvm-all.jar` 和单账号逻辑，不改协议核心；
-- 进程级故障隔离：一个账号异常不会影响其他账号；
-- 独立目录、独立端口、独立日志、独立 session；
-- 可单独重启/升级某个账号。
+因此单进程多 Bot 的改造面**只在应用层**（`YogurtApp` + `MilkyContext` + 路由 + `Paths`），不触碰协议核心。
 
-代价：
+优点（相对多进程方案）：
 
-- 每个 Worker 有一个 JVM 的固定内存开销；
-- Gateway 必须管理多个子进程、端口、日志和退出回收；
-- Gateway 自身是单点，需要外部服务管理器守护。
+- 无需子进程管理、端口池、内部 token 换发、WS/SSE Upgrade 反向代理、孤儿进程回收；
+- 一个端口、一份文档、一套日志，天然满足「单入口」；
+- 就绪判定从 HTTP 轮询 `get_login_info` 变成直接读 `connectionState`，更快更准；
+- 内存只有一份 JVM 固定开销。
+
+代价（见第 11 节逐条展开）：
+
+- **没有进程级故障隔离**：一个 slot 的 OOM 或不可恢复异常会拖垮整个进程；
+- 无法按账号独立升级 acidify 版本或单独换 jar；
+- Android/Harmony 首登用进程级 stdin（`readln()`），多号并发登录会互相阻塞，必须串行或改 Web 流程；
+- 内存预算从「每 Worker `-Xmx`」变成「全进程 `-Xmx` 按账号数分摊」。
 
 ---
 
@@ -158,9 +171,9 @@ Gateway 不理解具体业务参数，只做透明代理；Worker 返回的响�
 
 ### 4.1 地址与端口
 
-- 对外只暴露 Gateway 端口，例如 `0.0.0.0:3000`（或 `8080`，实现时确定后固定）；
-- Worker 全部使用 `127.0.0.1` 上的内部端口池（例如 `31000-31999`，或由系统分配）；不得对外网暴露；
-- 外部 base URL 只有一个，例如：`http://GATEWAY:3000`。
+- 对外只暴露一个端口，例如 `0.0.0.0:3000`（或 `8080`，实现时固定）；
+- 进程内不存在「Bot 端口」；
+- 外部 base URL 只有一个，例如 `http://GATEWAY:3000`。
 
 ### 4.2 公开接口一览
 
@@ -168,37 +181,33 @@ Gateway 不理解具体业务参数，只做透明代理；Worker 返回的响�
 |---|---|---|
 | `GET /docs/`、`GET /docs/*` | 否 | 唯一一份 Swagger UI 及静态资源 |
 | `GET /docs/openapi.json` | 否 | 唯一的 OpenAPI 文档 |
-| `POST /gateway/login/start` | 否 | 开始一个新的账号登录流程，创建临时 Worker 与 `login_id` |
+| `POST /gateway/login/start` | 否 | 开始一个新的账号登录流程，创建临时 `BotSlot` 与 `login_id` |
 | `GET /gateway/login/qrcode?login_id=...` | 否（凭 `login_id`） | 返回该登录会话的二维码 PNG 或二维码链接 |
-| `GET /gateway/login/status?login_id=...` | 否（凭 `login_id`） | 轮询登录状态；登录成功后一次性返回账号访问 token |
-| `POST /gateway/login/cancel` | 否（凭 `login_id`） | 取消登录并销毁临时 Worker |
-| `POST /api/*` | 是 | Milky 标准业务接口，按 Bearer token 路由到对应 Worker |
+| `GET /gateway/login/status?login_id=...` | 否（凭 `login_id`） | 轮询登录状态；成功后一次性返回账号访问 token |
+| `POST /gateway/login/cancel` | 否（凭 `login_id`） | 取消登录并销毁临时 slot |
+| `POST /api/*` | 是 | Milky 标准业务接口，按 token 路由到对应 slot |
 | `GET/WS /event` | 是（Header 或 query） | 对应账号的事件流 |
 | `GET /gateway/qrcode` | 是 | 已有账号 session 失效时，获取重新登录二维码 |
-| `GET /gateway/status` / `GET /gateway/me` | 是 | 查询当前 token 对应账号及 Worker 在线状态 |
+| `GET /gateway/status` / `GET /gateway/me` | 是 | 查询当前 token 对应账号及 slot 在线状态 |
 
-管理接口建议单独实现，使用管理员凭证，默认只允许监听回环或内网访问；不放进公开 Swagger，不对外部客户端暴露。
+管理接口使用管理员凭证，默认仅监听回环/内网，不放进公开 Swagger。Webhook 配置管理接口同属管理接口，见第 14 节。
 
 ### 4.3 统一错误响应
 
-建议 Gateway 自身的错误也尽量使用 Milky 的包裹格式，便于客户端统一处理：
+Gateway 自身的错误也使用 Milky 包裹格式：
 
 ```json
-{
-  "status": "failed",
-  "retcode": -401,
-  "message": "Invalid or missing access token"
-}
+{ "status": "failed", "retcode": -401, "message": "Invalid or missing access token" }
 ```
 
-与 HTTP 状态码配合使用（具体错误码表见第 10 节）：
+与 HTTP 状态码配合（错误码表见第 10 节）：
 
 - 缺少/非法/已吊销 token：HTTP `401`；
-- 请求频率超限、待登录 Worker 达到上限：HTTP `429`；
-- token 对应 Worker 正在启动/重启/暂不可用：HTTP `503`，返回 Gateway 的 `status: failed`；
-- token 合法但 QQ 尚未登录：透传 Worker 的 `{"status":"failed","retcode":-403,"message":"Bot is not logged in"}`；
-- Worker 已启动但业务失败：完全透传 Worker 的 `status/retcode/message`；
-- 禁止在 token 无效时回退到默认账号或任意其他账号。
+- 请求频率超限、待登录 slot 达到上限：HTTP `429`；
+- slot 正在启动/重连/暂不可用：HTTP `503`；
+- token 合法但 QQ 尚未登录：`{"status":"failed","retcode":-403,"message":"Bot is not logged in"}`；
+- 业务失败：完全透传该 slot 的 `status/retcode/message`；
+- **禁止 token 无效时回退到默认账号或任意其他账号。**
 
 ### 4.4 Token 携带规则
 
@@ -214,8 +223,8 @@ Content-Type: application/json
 ```
 
 - `/api/*` 只接受 `Authorization: Bearer <token>`；
-- 不建议在普通 HTTP API 的 URL query 放 token，避免被代理日志、浏览器历史记录；
-- Gateway 校验通过后，将外部 token **替换**为该 Worker 的内部 token 再转发，外部 token 不进入 Worker。
+- 不在普通 HTTP API 的 URL query 放 token；
+- token 校验通过后**不换发**任何 token，直接在该进程内把请求交给命中的 `BotSlot`；外部 token 不写日志。
 
 **WebSocket / SSE：**
 
@@ -225,157 +234,142 @@ http://GATEWAY:3000/event?access_token=<ACCOUNT_TOKEN>
 Accept: text/event-stream
 ```
 
-- 浏览器原生 WebSocket / EventSource 不能设置自定义 Authorization Header，因此 `/event` 接受 `access_token` 查询参数；
-- 服务端客户端也可使用 `Authorization: Bearer <token>`；
-- Gateway 必须对访问日志、错误日志中的 `Authorization` 和 `access_token` 参数脱敏。
+- 浏览器原生 WebSocket / EventSource 不能设自定义 Header，故 `/event` 接受 `access_token` query；
+- 服务端客户端也可用 `Authorization: Bearer <token>`；
+- 必须对访问日志、错误日志中的 `Authorization` 与 `access_token` 脱敏。
 
-### 4.5 Token → Worker 路由逻辑
+### 4.5 Token → BotSlot 路由逻辑
 
-1. 从请求提取 token（Header 或 `/event` query）；
-2. 计算 token 的 hash，在 token 表中查找未吊销记录；
-3. 找到记录 → `account_id` → 当前 `active_worker_id` → Worker 进程/内部端口；
-4. 检查 Worker 是否处于可代理状态（`STARTING/WAITING_QR/ONLINE/RECONNECTING` 分别按规则处理）；
-5. 重写 `Authorization` 为 Worker 内部 token，转发到 `http://127.0.0.1:<worker_port>{原 path+query}`；
-6. 流式返回响应；
-7. 无记录/已吊销/空 token → 401，绝不转发。
+1. 从请求提取 token（Header，或 `/event` 的 query）；
+2. 计算 token 的 hash，在 token 表查找未吊销记录；
+3. 命中 → `account_id` → `BotSlot`（进程内对象引用）；
+4. 检查 slot 状态（`STARTING/WAITING_QR/ONLINE/RECONNECTING` 分别按规则处理）；
+5. 把 slot 放入 `call.attributes[BotSlotKey]`，进入 `/api` 或 `/event` 处理器；
+6. 处理器用 `slot.ctx` 作为 `MilkyContext` receiver 执行业务 / 订阅 `slot.ctx.eventFlow`；
+7. 无记录/已吊销/空 token → 401，不进入任何 handler。
+
+> 与旧方案的区别：这里第 5~6 步是**同一个进程内的对象分派**，不是 HTTP 反向代理，因此不需要内部 token、不需要重写 `Authorization`、没有长连接 Upgrade 透传问题。
 
 ---
 
 ## 5. 登录与 Token 生命周期
 
-本节定义“扫码登录成功 → 获取访问 token → 后续每次请求携带 token”的完整流程，以及已有账号 session 恢复流程。
-
 ### 5.1 新账号登录流程（成功后才签发 token）
 
 ```text
-客户端                           Gateway                        临时 Worker
-  │ POST /gateway/login/start       │                                │
-  │───────────────────────────────>│ 校验限流/并发上限              │
-  │                                │ 创建 pending login + worker 配置│
-  │                                │ 启动 Worker（127.0.0.1:临时端口）│
-  │                                │───────────────────────────────>│
-  │<── login_id, qrcode_url,       │<── 探测等待二维码就绪 ─────────│
-  │    expires_at                  │                                │
-  │                                │                                │
-  │ GET /gateway/login/qrcode?login_id=...                          │
-  │───────────────────────────────>│ 读取 qrcode.png / 二维码链接   │
-  │<── image/png 或 text/uri-list  │                                │
-  │                                │                                │
-  │ （用户用手机 QQ 扫码并确认）    │                                │
-  │                                │<── Worker 登录成功、写 session │
-  │ GET /gateway/login/status?login_id=...                          │
-  │───────────────────────────────>│ 探测 Worker /api/get_login_info│
-  │                                │ 得到 uin/nickname、校验 uin 去重│
-  │                                │ 生成高熵访问 token、存 hash    │
-  │<── state=online, token, uin,   │                                │
-  │    nickname（token 只返回一次） │                                │
+客户端                        Gateway                                  临时 BotSlot
+  │ POST /gateway/login/start    │                                          │
+  │─────────────────────────────>│ 限流/并发上限校验                        │
+  │                              │ 建临时 slot（uin=0, 独立临时目录）       │
+  │                              │ 启动 Bot，pcBot.login(onQrCode=...)       │
+  │                              │─────────────────────────────────────────>│
+  │<── login_id, qrcode_url,     │<── 首个 onQrCode 回调，写入 qrcode.png ──│
+  │    expires_at                │                                          │
+  │                              │                                          │
+  │ GET /gateway/login/qrcode?login_id=...                                │
+  │─────────────────────────────>│ 读 slot 目录的 qrcode.png / 二维码链接   │
+  │<── image/png 或 text/uri-list│                                          │
+  │                              │                                          │
+  │ （手机 QQ 扫码并确认）        │<── 登录成功，Bot 写 session-store.json ──│
+  │ GET /gateway/login/status?login_id=...                                │
+  │─────────────────────────────>│ 读 slot.bot.client.connectionState / uin │
+  │                              │ 校验 uin 去重                            │
+  │                              │ 生成高熵访问 token、存 hash              │
+  │<── state=online, token, uin, │                                          │
+  │    nickname（token 只返回一次）│                                        │
 ```
 
 详细步骤：
 
-1. 客户端调用 `POST /gateway/login/start`，不带任何账号 token；可以携带可选的客户端提示字段（例如备注），但不包含 QQ 密码。
-2. Gateway 执行限流、全局待登录并发检查，创建 `pending login` 记录和一个全新 `worker_id`（临时实例目录）。
-3. Gateway 为该临时 Worker 生成配置并启动它：
-   - `protocol.uin = 0`（若管理端指定了期望 uin 可填入）；
-   - `milky.http.host = 127.0.0.1`，端口从内部端口池分配；
-   - `milky.http.accessToken` 为随机内部 token；
-   - 工作目录为独立实例目录，拥有独立 `qrcode.png`、`session-store.json`、日志。
-4. Gateway 等待 Worker 启动并生成二维码；状态为 `waiting_qr`。
-5. 客户端通过 `GET /gateway/login/qrcode?login_id=...` 获取二维码（推荐返回 `image/png`；也可以返回 Worker 日志中的二维码 URL，文本形式）。也可以由前端直接将返回的 PNG 展示给用户。
-6. 客户端轮询 `GET /gateway/login/status?login_id=...`（轮询间隔建议 1~2 秒；不要高频暴力轮询）。
-7. QQ 扫码并确认后，Worker 完成登录、写入自己的 `session-store.json`，`POST /api/get_login_info` 开始返回成功。
-8. Gateway 探测到 Worker 在线后，读取 `uin/nickname`：
-   - 校验该 `uin` 是否已存在其他活跃账号/Worker（见 5.4 重复账号处理）；
-   - 为账号生成至少 256 bit 高熵随机的访问 token，保存其 hash 与账号、Worker 的绑定关系；
-   - 状态变为 `online`。
-9. 首次返回 `online` 的 `status` 响应中一次性包含明文 token、`uin`、`nickname`；之后状态查询不再返回明文 token。
-10. 客户端保存 token。之后所有请求：
-
-    ```http
-    POST /api/xxx
-    Authorization: Bearer <TOKEN>
-    ```
-
-    即可由 Gateway 路由到该 Worker。
+1. 客户端调用 `POST /gateway/login/start`，不带账号 token；可带可选备注，不含 QQ 密码。
+2. Gateway 执行限流、全局待登录并发检查，创建 `pending login` 记录与一个临时 `slot_id`（临时实例目录）。
+3. Gateway 为该临时 slot 生成 `YogurtConfig` 并启动 `Bot`：
+   - `protocol.uin = 0`（若管理端指定期望 uin 则填入）；
+   - 数据目录为独立实例目录，拥有独立 `qrcode.png`、`session-store.json`、日志；
+   - **不再有 `milky.http.host/port/accessToken`**（进程内无内部 HTTP 端口）。
+4. 走 PC 登录路径 `pcBot.login(onQrCode = { qr -> 写入 slot 目录 qrcode.png })`；状态 `WAITING_QR`。
+5. 客户端 `GET /gateway/login/qrcode?login_id=...` 获取二维码（推荐 `image/png`）。
+6. 客户端轮询 `GET /gateway/login/status?login_id=...`（间隔 1~2 秒）。
+7. 扫码确认后，`Bot` 完成登录、写入 slot 目录的 `session-store.json`，`bot.client.connectionState` 变为 `Online`。
+8. Gateway 读到在线后，读取 `uin/nickname`：
+   - 校验该 `uin` 是否已存在其他活跃 slot（5.4 重复账号处理）；
+   - 生成 ≥256 bit 高熵 token，保存 hash 与账号/slot 绑定；
+   - 状态 `ONLINE`。
+9. 首次返回 `online` 的 `status` 响应一次性包含明文 token、`uin`、`nickname`；之后不再返回明文。
+10. 客户端保存 token，之后所有请求带 `Authorization: Bearer <TOKEN>`。
 
 ### 5.2 登录状态机
 
-`pending login` / `login_id` 建议状态：
-
 ```text
 CREATED
-  → STARTING_WORKER
+  → STARTING_BOT
   → WAITING_QR
-  → WAITING_CONFIRM（可选，扫码待确认）
+  → WAITING_CONFIRM（可选）
   → ONLINE -----------→ 签发 token（一次性）
   → FAILED
   → EXPIRED
   → CANCELED
 ```
 
-窗口期结束或失败时，Gateway 必须销毁临时 Worker、删除临时目录/二维码，释放端口与 `login_id`。
+窗口期结束或失败时，Gateway 必须 `slot.bot.shutdown()`、销毁临时目录/二维码、释放 `login_id` 与并发额度。
 
-### 5.3 已有账号/Worker 恢复流程
+### 5.3 已有账号 / Slot 恢复流程
 
-1. Gateway 从账号注册表读取已保存账号（`uin`、`worker_id`、token hash、启用状态）；
-2. Gateway 启动/恢复对应 Worker（工作目录、配置、`session-store.json` 保持）；
-3. Worker 自动加载 session 并登录 QQ：
-   - 成功：状态 `ONLINE`，原访问 token 继续有效；
-   - session 失效：状态变为 `LOGIN_REQUIRED` 或 `WAITING_QR`。
-4. 客户端仍使用原 token 调用 `GET /gateway/qrcode`，Gateway 返回该 Worker 的新二维码；重新扫码后 Worker 更新 session，原 token 不变。
-5. `GET /gateway/status`（带 token）可用于查看 `uin/nickname/worker_state/login_required`。
+1. Gateway 从账号注册表读取 `enabled=true` 的账号（`uin`、`slot_id`、token hash）；
+2. 为每个账号 `BotSlot.start()`：用该账号目录的 `config.json` + `session-store.json` 新建 `Bot`；
+3. `ReconnectPolicy(enabled = true)` 让 `Bot` 自动加载 session 并登录：
+   - 成功：`ONLINE`，原 token 继续有效；
+   - session 失效：`WAITING_QR` / `LOGIN_REQUIRED`。
+4. 客户端仍用原 token 调 `GET /gateway/qrcode`，Gateway 返回该 slot 的新二维码；重扫后 session 更新，token 不变。
+5. `GET /gateway/status`（带 token）返回 `uin/nickname/slot_state/login_required`。
 
 ### 5.4 重复 QQ 号处理
 
-同一个 QQ 号不能被两个 Worker 同时登录，否则会互相踢下线并产生 session 混乱。扫码得到 `uin` 后必须：
+同一 QQ 号不能被两个 `Bot` 同时登录（即使同进程也不行，会互踢 + session 互相覆盖）。扫码得到 `uin` 后必须：
 
-1. 查询账号注册表是否已有该 `uin`；
-2. 如果已存在：
-   - 默认拒绝本次新登录，停止并清理刚创建的临时 Worker；
-   - 返回明确错误（例如 `account_exists` / `retcode=-409`）；
-   - 提示客户端使用已有 token 重新扫码，或走管理员找回/吊销流程；
-3. 只有该 `uin` 未注册或已明确停用/删除时，才建立新的账号记录和签发 token。
+1. 查账号注册表是否已有该 `uin`；
+2. 已存在：拒绝本次登录，`slot.bot.shutdown()` 并清理临时目录，返回 `account_exists` / `retcode=-409`，提示用已有 token 重扫或走管理员找回/吊销；
+3. 只有未注册或已明确停用/删除时，才建立新账号记录并签发 token。
 
 ### 5.5 Token 持久性
 
-- **Gateway 重启**：token hash 和账号→Worker 映射持久化；token 继续有效；Gateway 重新拉起 Worker；
-- **Worker 重启**：token 继续有效；Gateway 通过 mapping 找到同一账号，Worker 用 session 自动恢复；无需重发 token；
-- **QQ session 失效**：token 继续有效；凭 token 获取新二维码重新扫码；
-- **Worker 内部端口变化**：不影响 token，因为 token 映射到账号/worker 记录，而不是端口；
-- **Worker 内部 token 变化**：不影响外部 token；Gateway 每次代理时重新读取/注入当前内部 token；
-- 只有主动吊销 token、账号被停用/删除或管理员轮换后，旧 token 才立即失效。
+- **Gateway 重启**：token hash 与账号→slot 映射持久化；token 继续有效；重新为各账号建 slot；
+- **Bot/slot 重启**：token 继续有效；用同目录 session 自动恢复；
+- **QQ session 失效**：token 继续有效；凭 token 取新二维码重扫；
+- **slot 对象重建/换号重登**：不影响 token，因为 token 映射到账号记录，不是对象地址；
+- 只有主动吊销、账号停用/删除或管理员轮换后，旧 token 才立即失效。
 
 ---
 
 ## 6. Gateway 数据模型与持久化
 
-Gateway 可以使用 SQLite、JSON 文件或小型嵌入式数据库；必须持久化以下逻辑实体（字段名可按实现调整）：
+持久化可用 SQLite 或 JSON（小规模时 JSON + 原子写 + 文件锁即可）。需持久化以下逻辑实体：
 
-### 6.1 Account / Worker 记录
+### 6.1 Account / Slot 记录
 
 ```text
-worker_id          内部实例 UUID（稳定，用于目录名）
+slot_id            内部实例 UUID（稳定，用于目录名）
 account_id         内部账号 ID（例如 uin 或独立 UUID）
 uin                实际登录的 QQ 号（登录成功后回填）
 nickname           昵称（缓存，可选）
-worker_dir         实例目录
-internal_port      内部回环端口
-internal_token     Worker 内部 token（只供 Gateway 使用）
+data_dir           实例目录
 state              STARTING / WAITING_QR / ONLINE / RECONNECTING / LOGIN_REQUIRED / STOPPED / FAILED
 enabled            bool（停用后不自动启动）
 created_at / updated_at
 last_error         脱敏后的最近错误
+webhook_mode       inherit / override / disabled（缺省 inherit）
+webhook_url        仅 override 时有效
+webhook_access_token  仅 override 时有效；加密存储、展示脱敏
 ```
 
 ### 6.2 Access Token 记录
 
 ```text
 token_id
-account_id / worker_id
+account_id / slot_id
 token_hash         SHA-256/等效不可逆哈希（不存明文）
 label              可选备注（客户端/设备）
-created_at
-last_used_at
+created_at / last_used_at
 expires_at         可选；长期 token 可为空
 revoked_at         非空表示已吊销
 ```
@@ -384,10 +378,9 @@ revoked_at         非空表示已吊销
 
 ```text
 login_id_hash      只存哈希
-worker_id          本次临时 Worker
-state              CREATED / STARTING_WORKER / WAITING_QR / WAITING_CONFIRM / ONLINE / FAILED / EXPIRED / CANCELED
-created_at
-expires_at
+slot_id            本次临时 slot
+state              CREATED / STARTING_BOT / WAITING_QR / WAITING_CONFIRM / ONLINE / FAILED / EXPIRED / CANCELED
+created_at / expires_at
 token_delivered_at 非空表示明文 token 已返回，之后不可再次返回
 last_error
 client_hint        可选备注
@@ -395,109 +388,124 @@ client_hint        可选备注
 
 ### 6.4 存储安全要求
 
-- 所有 token 明文只在生成瞬间存在，持久化只保存不可逆 hash；
-- 比较使用常量时间比较；
-- 管理凭证、签名服务 token 不写入日志、不出现在公开文档；
-- 账号目录和数据库文件权限限制为服务运行用户；
-- 账号/Worker 删除时同步吊销/清理关联 token、session（session 是否保留可由配置决定，默认删除前先停 Worker）。
+- token 明文只在生成瞬间存在，持久化只存不可逆 hash；
+- 比较使用**常量时间比较**（注意：现有 `api/Auth.kt`、`event/Auth.kt` 用 `!=` 字符串比较，改造时应换成常量时间比较）；
+- 管理凭证、签名服务 token 不写日志、不进公开文档；
+- 账号目录与数据库权限限制为服务运行用户；
+- 账号/slot 删除时同步吊销/清理关联 token、session（是否保留 session 由配置决定，默认先停 slot 再删）。
 
 ---
 
-## 7. Worker 管理详细设计
+## 7. 进程内 BotSlot 管理详细设计
 
 ### 7.1 目录布局
 
-建议 Gateway 根目录：
-
 ```text
 gateway/
-  gateway.json 或 gateway.db       # 账号/token/状态持久化
+  gateway.json 或 gateway.db        # 账号/token/状态持久化
   data/
-    instances/<worker_id>/
+    accounts/<slot_id>/
       config.json
       session-store.json
+      session-store-android.json    # 仅 Android 协议
       qrcode.png
-      worker.log
+      slot.log
 ```
 
-登录前临时 Worker 也使用自己的 `worker_id` 目录；扫码成功后直接将 `worker_id` 绑定到账号记录，不需要移动正在被进程打开的文件目录（Windows 下尤其避免运行中重命名目录）。
+登录前的临时 slot 也用自己的 `slot_id` 目录；扫码成功后直接把 `slot_id` 绑定到账号记录，**不需要移动目录**。因为 `Paths` 目前是固定文件名的 `object`，改造时须改为按目录实例化（见 9.1）。
 
-### 7.2 Worker 配置生成
+### 7.2 每 slot 的 YogurtConfig 生成
 
-Gateway 启动 Worker 前生成完整 `config.json`（当前 Yogurt 配置版本为 3，需保持兼容）：
+Gateway 为每个 slot 生成独立 `config.json`（当前 `configVersion = 3`，需保持兼容）。相对旧方案的差异：**去掉 `milky.http.host/port/accessToken` 的作用**，其余保留：
 
 ```jsonc
 {
   "configVersion": 3,
   "protocol": {
-    "uin": 0,                         // 新登录为 0；已有账号填实际 uin
+    "uin": 0,
     "password": "",
     "os": "Linux",
     "version": "default",
-    "signApiUrl": "http://47.100.130.67:8080/",
+    "signApiUrl": "http://SIGN_API:8080/",
     "signApiHttpProxy": "",
-    "pcLagrangeSignToken": "<签名服务 token>",
+    "pcLagrangeSignToken": "<每账号签名 token>",
     "androidUseLegacySign": false,
     "autoRenewSession": true
   },
   "milky": {
-    "http": {
-      "host": "127.0.0.1",
-      "port": 31001,
-      "prefix": "",
-      "accessToken": "<每 Worker 随机内部 token>",
-      "corsOrigins": []
-    },
     "webhook": { "endpoints": [] },
     "reportSelfMessage": false,
     "preloadContacts": false,
     "ffmpegPath": ""
   },
-  "logging": {
-    "ansiLevel": "ANSI256",
-    "coreLogLevel": "INFO"
-  },
-  "security": { "skipOnLaunchListenAddressCheck": false },
+  "logging": { "ansiLevel": "ANSI256", "coreLogLevel": "INFO" },
+  "security": { "skipOnLaunchListenAddressCheck": true },
   "debug": { "enableFaceDetailsApi": false }
 }
 ```
 
 注意：
 
-- 现有 Yogurt 启动时会读取并重写 `config.json`；Gateway 不要与 Worker 同时写同一文件；
-- 已有账号应配置 `protocol.uin` 为目标 QQ 号，扫码登录时 Worker 会校验实际扫码账号与配置不一致并报错，避免扫错号；
-- `milky.http.accessToken` 必须是每 Worker 独立随机值，不能与外部 token 相同；
-- `reportSelfMessage`、webhook、debug 功能按需配置；如开启 webhook，默认由 Worker 直接发往配置的外网 URL。
+- 现有 Yogurt 启动时会读取并**回写** `config.json`；改造后 `YogurtConfig.load(path)` 只读，`config.json` 由 **Gateway 独占写入/重写**，避免与 Bot 启动回写冲突；每 slot 只读写自己的目录，绝不共用；
+- `protocol.signApiUrl` 为空时**不得 `halt(1)`**：置该 slot `FAILED` + `last_error`，其它 slot 继续（共享进程禁 `halt`）；
+- 已有账号应配置 `protocol.uin` 为目标 QQ 号，`login()` 会校验实际扫码账号，避免扫错号（`UnexpectedUinException`）；
+- `milky.webhook.endpoints` 由 Gateway 按「生效推送配置」生成（第 14 节）；
+- `security.skipOnLaunchListenAddressCheck` 可置 true，因为进程内不存在把 Worker 端口暴露公网的风险（但对外端口仍需自行控制访问）。
 
-### 7.3 内部端口分配
+### 7.3 BotSlot 结构（概念）
 
-- 网关维护回环端口池（例如 `31000-31999`）或向操作系统申请空闲端口；
-- 分配前检查端口未被监听，启动后写入该 Worker 的配置；
-- 端口只绑定 `127.0.0.1`，不写进公开文档、不返回给外部客户端；
-- Worker 停止/删除后回收端口；重新启动可使用新端口，外部 token 不受影响。
+```kotlin
+class BotSlot(
+    val slotId: String,
+    val dataDir: Paths,                 // 实例化后的 Paths(dir)
+    val config: YogurtConfig,           // 从 dataDir/config.json 加载（只读）
+    val scope: CoroutineScope,          // SupervisorJob + 账号级 CoroutineExceptionHandler（隔离载体）
+) {
+    lateinit var bot: Bot<*>
+    lateinit var ctx: MilkyContext       // 构造时注入 bot，并 by slot.scope
+    var state: SlotState = STARTING
+    val eventConnections = mutableSetOf<ConnectionHandle>()  // 该 slot 的 /event WS/SSE
 
-### 7.4 启动、就绪探测与状态判断
+    suspend fun start() {
+        bot = buildBot(this, sharedHttpClient)          // AcidifyClient.pc(scope = scope)
+        ctx = MilkyContext(..., injectedBot = bot, scope = scope)
+        ctx.startCollectors()                           // 显式启动事件收集/webhook，不等 ApplicationStarted
+        // 登录 / session 自动恢复
+    }
+    suspend fun stop() {
+        eventConnections.forEach { it.close() }         // 断旧 /event 连接
+        bot.shutdown()                                  // 落盘 session
+    }
+}
+```
 
-1. Gateway 用独立工作目录启动 `java -jar yogurt-jvm-all.jar` 子进程；
-2. stdout/stderr 重定向到该 Worker 的 `worker.log`，记录 PID、启动时间、退出码；
-3. 轮询 Worker 的 `POST /api/get_login_info`（携带内部 token）：
-   - HTTP 连接失败/超时：`STARTING` 或 `FAILED`；
-   - 返回 `status:"failed", retcode:-403, message:"Bot is not logged in"`：Worker HTTP 已启动但 QQ 尚未登录 → `WAITING_QR`（新账号）或 `LOGIN_REQUIRED`（已有账号 session 失效）；
-   - 返回 `status:"ok", retcode:0, data.uin/nickname`：`ONLINE`；
-4. 新账号登录期间，Gateway 可读取 `qrcode.png` 或解析日志中的二维码链接；`qrcode.png` 每次新登录会变化，Gateway 应缓存/提供当前文件；
-5. 可选：后续给 Worker 增加 `/health` 接口便于更精细的状态区分，但首版可直接用 `get_login_info` 探测。
+要点：`scope` 是**每 slot 独立 SupervisorJob**，同时作为 `AcidifyClient` 的协程载体和 `MilkyContext` 的委托目标——这是隔离真正生效的关键（见 7.5 / 9.5）。
 
-### 7.5 自动启动、重启和关闭
+### 7.4 启动、就绪判定与状态
 
-- Gateway 启动时读取所有 `enabled=true` 的账号并自动启动对应 Worker；
-- 启动应有并发上限和错峰，避免同时启动大量 JVM 或同时向签名服务发请求；
-- Worker 非正常退出且账号仍启用时，按指数退避重启（例如 1s、2s、5s、10s、30s，设置最大退避和重启次数告警）；
-- 手动停止/账号停用/账号删除时设置停止意图，不再自动重启；
-- Gateway 关闭时先通知所有 Worker 优雅停止，超时后强制终止；确保 session 已落盘；
-- Gateway 重启时需要处理孤儿 Worker：
-  - 记录每个 Worker PID/启动标识；
-  - Linux 使用进程组/cgroup，Windows 使用 Job Object 或 PID + 启动时间核对；
-  - 不能简单再启动一份新 Worker 与孤儿 Worker 同时登录同一 QQ 号。
+1. `BotSlot.start()`：`Paths(dataDir)` + `YogurtConfig.load(dataDir/config.json)` 构造 `Bot`（复用 `BotBootstrap` 的 PC/Android 分支逻辑，但 `config` 来自 slot 而非全局 `YogurtApp.config`）；`AcidifyClient.pc(..., scope = slot.scope, config = ClientConfig(httpClient = sharedHttpClient, ...))`；
+2. 构造 `MilkyContext` 时**注入 `bot` 与 `scope`**（见 9.4 的 DI 策略：显式注入、不用 keyed DI），per-slot 路径不再 `resolve<Bot<*>>()`；
+3. **显式启动收集器**：调用 `ctx.startCollectors()`，内部用 `slot.scope.launch` 订阅 `bot.events` 并启动 webhook 收集。**这是硬性要求**：原来的 `application.monitor.subscribe(ApplicationStarted)` 只触发一次，运行时 `login/start` 新建的 slot 永远等不到该事件，会导致 `_bot` 未初始化、`eventFlow` 不 collect、webhook 不跑（见 9.5 A1）；
+4. 就绪判定**直接读对象状态**，不再 HTTP 轮询：
+   - `!::bot.isInitialized` → `STARTING`；
+   - `connectionState.value is Online` → `ONLINE`；
+   - 未登录但 Bot 存活 → `WAITING_QR`（新号）或 `LOGIN_REQUIRED`（session 失效）；
+   - `ReconnectPolicy` 已在断线时自动重连 → `RECONNECTING`；
+   - 启动抛 `UnexpectedUinException` / `WtLoginException` 等 → `FAILED`（记 `last_error`）。
+5. 新号登录二维码：`pcBot.login(onQrCode = { qr -> QrCodeUtils 写 qrcode.png })` 直接写 slot 目录，Gateway 缓存该文件路径供 `login/qrcode` 读取。
+
+### 7.5 自动启动、重启、关闭与隔离
+
+- Gateway 启动时读取所有 `enabled=true` 账号并**并发上限内错峰** `start()`；
+- 单账号异常退出（`Bot` 内部 LoginException / 事件处理异常）不自动重启整个进程，而是：
+  - 若为 `Bot` 连接级异常 → 交给 `ReconnectPolicy`；连续失败超阈值再 `slot.stop(); slot.restart()`（指数退避 1s/2s/5s/10s/30s）；
+- **协程隔离**：每个 slot 独立 `SupervisorJob` scope，**该 scope 必须传给 `AcidifyClient.pc(scope=...)`**（`transport`/push-decoder/heartbeat 都跑在它上面，见 `AcidifyClient.kt`），并作为 `MilkyContext by slot.scope` 的委托目标；**禁止传 `Application` scope**，否则一个 bot 异常/取消会波及整进程。事件收集的逐事件 try/catch 由 `MilkyContext` 提供；
+- **slot 重启断连**：`slot.stop()` 必须关闭该 slot 名下所有 `/event` WS/SSE 连接（维护 slot↔连接映射），避免旧连接挂在已停止 slot 的 `eventFlow` 上变成僵死流；
+- **`eventFlow` 语义**：`MutableSharedFlow(extraBufferCapacity=100, DROP_OLDEST)`、**无 replay**；晚连接的 `/event` 客户端收不到历史事件；webhook 与 `/event` 是同一 flow 的广播消费者，互不阻塞（见 9.5 C）；
+- **禁止 `halt`**：共享进程里任何 slot 路径都不得 `halt()`；故障一律置该 slot `FAILED` + `last_error`（见 7.2 / 9.5 B3B4）；
+- **内存预算**：单 JVM 一个 `-Xmx`，按 `基础 + 账号数 × 单号估算` 设置；设置全局最大账号数；大量账号（如 >20）再评估是否回退多进程；
+- Gateway 关闭：对所有 slot `stop()`（优雅关连接 + 落盘 session），再 `server.stop()`；
+- **无孤儿进程问题**：所有 Bot 都在本进程内，进程退出即全部回收。
 
 ---
 
@@ -510,109 +518,136 @@ http://GATEWAY:3000/docs/
 http://GATEWAY:3000/docs/openapi.json
 ```
 
-只有一份 Swagger UI、一份 OpenAPI 文档；标准业务接口路径保持 `/api/...`，不出现任何账号 ID。
+一份 Swagger、一份 OpenAPI；标准业务路径保持 `/api/...`，不出现账号 ID。
 
 ### 8.2 鉴权定义
 
 - `components.securitySchemes.bearerAuth`：`type: http`, `scheme: bearer`；
-- 所有 `/api/*` 与账号级 Gateway 接口使用 `security: [{"bearerAuth": []}]`（必需）；
-- 登录辅助接口 `/gateway/login/start`、`/gateway/login/status`、`/gateway/login/qrcode` 标记为 `security: []`（使用 `login_id` 参数）；
-- 文档描述中明确：**一份文档服务所有账号；在 Swagger UI 的 Authorize 中填入某个账号的 token，所有 Try it out 请求自动带 `Authorization: Bearer <token>`；切换账号只需更换 Authorize 中的 token。**
+- 所有 `/api/*` 与账号级 Gateway 接口 `security: [{"bearerAuth": []}]`；
+- 登录辅助接口 `/gateway/login/*` 标记 `security: []`（用 `login_id` 参数）；
+- 文档明确：**一份文档服务所有账号；在 Authorize 填入某账号 token，所有 Try it out 自动带 `Authorization: Bearer <token>`；切换账号只需换 token。**
 
 ### 8.3 文档内容组织
 
-建议保留现有生成器的 schema/path 生成逻辑，并补充：
+- 原有 69 个业务接口 + `/event` 不变；
+- 网关登录接口（`登录` tag）：`/gateway/login/start|qrcode|status|cancel`、`/gateway/qrcode`、`/gateway/status`；
+- 管理接口不进公开 Swagger；
+- `servers` 保持 `[{"url": "/"}]`；
+- 生成器仍以 `acidify-milky-bridge/src/commonMain/kotlin/milky/Types.kt` 为 schema 来源（`yogurt/tools/gen_openapi.py`）。
 
-- 原有 69 个业务接口 + `/event`；
-- 网关登录接口（可在同一份 Swagger 中用 `登录` tag 展示）：
-  - `POST /gateway/login/start`
-  - `GET /gateway/login/status`
-  - `GET /gateway/login/qrcode`
-  - `POST /gateway/login/cancel`
-  - `GET /gateway/qrcode`
-  - `GET /gateway/status`
-- 管理接口不放进公开 Swagger，或仅输出到独立的内网管理员文档；
-- `servers` 保持 `[{"url": "/"}]`，因为外部只有同一 Gateway 地址；
-- 生成器仍以 `acidify-milky-bridge/.../milky/Types.kt` 为业务 schema 来源，避免文档与协议漂移。
+### 8.4 Swagger UI 限制
 
-### 8.4 Swagger UI 限制说明
-
-- Swagger UI 的 Authorize 同一时间只保存一个 Bearer 值；操作另一账号时需重新输入另一个 token；
-- 浏览器无法为 WebSocket/SSE 设置 Authorization Header，因此事件流调试仍需用能携带 `?access_token=` 的客户端；Swagger 的 Try it out 主要用于验证 HTTP API；
-- Authorize 中输入的 token 会保存在浏览器本地（如果开启 `persistAuthorization`），公开/共享电脑需注意退出时清除授权。
+- Authorize 同一时间只存一个 Bearer；切账号需重填；
+- 浏览器无法为 WS/SSE 设 Header，事件流调试仍需能带 `?access_token=` 的客户端；
+- `persistAuthorization` 会存浏览器本地，共享机器需注意清除。
 
 ---
 
-## 9. 实现分期建议
+## 9. 代码改造清单（落到本仓）
 
-> 本节只给实施路线，不代表当前阶段已实施。
+这是本方案相对旧方案**唯一新增的复杂度**：把应用层「单账号」假设改成「多 slot」。协议层（`acidify-core`/`acidify-bot`）不动。
 
-### Phase 0：现状能力验证（先验证再编码）
+### 9.1 必改点（按依赖顺序）
 
-- 用现有 `yogurt-jvm-all.jar` 在独立工作目录、独立内部端口启动单账号 Worker；
-- 验证首登二维码生成/读取、session 保存、Worker 重启自动登录；
-- 验证 `POST /api/get_login_info` 在未登录/已登录状态下的返回；
-- 验证 Gateway 侧 WebSocket Upgrade、SSE 流式转发、大 JSON/文件 URI 请求的代理特性；
-- 验证 Gateway 重启后清理孤儿 Worker 的机制（Windows/Linux）。
+| # | 文件 | 现状 | 改造 |
+|---|---|---|---|
+| 1 | `yogurt/.../Paths.kt` | `object Paths` 固定文件名（相对 CWD） | 改为 `class Paths(val dir: Path)`，config/qrCode/sessionStore 均基于 `dir` 计算；保留一个默认实例兼容单号启动 |
+| 2 | `yogurt/.../config/YogurtConfig.kt` | `loadOrCreate()` 读固定 `config.json`，缺文件时 `readlnOrNull()` 阻塞并回写 | 增加 `YogurtConfig.load(path)`：按 slot 目录**只读**加载，**去掉交互式 `readln`**；加载失败由调用方置该 slot `FAILED`（不 `halt`）；config 由 Gateway 独占写入 |
+| 3 | `yogurt/.../BotBootstrap.kt` | `initializeBot()` 用全局 `config`，`AcidifyClient.pc(..., this /* Application */, ...)`，`dependencies { provide<Bot<*>> }` 单例注入 | 拆出 `buildBot(slot, sharedHttpClient): Bot<*>`：`scope` 传 **`slot.scope`**（非 `Application`），`ClientConfig(httpClient = sharedHttpClient)`；不再往全局 DI 提供单例 |
+| 4 | `acidify-milky-bridge/.../MilkyContext.kt` | `init` 里 `dependencies.resolve<Bot<*>>()`，且靠 `application.monitor.subscribe(ApplicationStarted)` 才开始收集 | 改为**构造函数注入 `bot` + `scope`**（`injectedBot`/`scope` 可空以兼容单号旧行为）；新增 `startCollectors()` 由 `slot.start()` 显式调用，把 `ApplicationStarted` 订阅换成 `slot.scope.launch`；`by slot.scope` 而非 `by application`。详见 9.4 / 9.5 |
+| 5 | `acidify-milky-bridge/.../Configure.kt` | `context(ctx) { route("/api"){...} route("/event"){...} }` 绑死单 ctx | 改为运行时按 `call` 取 ctx：`route(prefix) { apiRoutes() }` 由 `serve()` 内部解析 slot.ctx；`/event` 同理从 `call.attributes` 取 slot。`with(application){ eventWebhook() }` 改为每 slot 显式启动 |
+| 6 | `acidify-milky-bridge/.../api/Auth.kt` | 比较 `== "Bearer ${ctx.httpAccessToken}"` | 改为：解析 token → `TokenRegistry.lookup(hash)` → 命中则 `call.attributes[BotSlotKey] = slot` 并放行，否则 401；用常量时间比较 |
+| 7 | `acidify-milky-bridge/.../api/HttpRoutes.kt` | `serve()` 用 route 级 `ctx`（仅取 logger / receiver） | `serve()` 内 `val slot = call.attributes[BotSlotKey]`，用 `context(slot.ctx){ withMediaSourceScope { handler.handleRaw(raw) } }`（**必须用 `context(expr){ }` 引入 ctx 上下文接收者；`with(expr){ }` 只设 extension receiver，不满足 `handleRaw` 的 `context(ctx: MilkyContext)` 形参**）；logger 用 `slot.ctx.bot.client.createLogger(...)`。**69 个 handler 不动** |
+| 8 | `acidify-milky-bridge/.../api/LoginProtect.kt` | `application.dependencies.resolve<Bot<*>>()` | 改为从 `call.attributes` 取 slot 判断 `isOnline` |
+| 9 | `acidify-milky-bridge/.../event/Auth.kt` | 比较单个 `ctx.httpAccessToken` | 同 #6：token → slot，写 attributes |
+| 10 | `acidify-milky-bridge/.../event/Webhook.kt` | `dependencies.resolve<Bot<*>>()`，且靠 `ApplicationStarted` 订阅 | 改为 `slot.start()` 里用 `slot.scope.launch` 起收集器，订阅 `slot.ctx.eventFlow`、用 `slot.bot` + `slot.ctx.webhookEndpoints`（去掉全局 resolve 与 `ApplicationStarted` 依赖） |
+| 11 | `yogurt/.../YogurtApp.kt` | `object` 单例 + `createServer()` 里 `initializeBot()` 一次 | 去单例化：`createServer()` 只装插件与路由；启动所有 slot、挂 `TokenRouter`；port/host 来自 gateway 级配置 |
+| 12 | `yogurt/.../util/SessionStoreUtils.kt` | `configureSessionStoreAutoSave()` 全局固定文件 + 内部 `resolve<Bot<*>>()` | 改签名为 `configureSessionStoreAutoSave(bot: Bot<*>)`，按 slot 目录注册保存，**去掉内部 resolve** |
+| 13 | `yogurt/.../util/LoggingUtils.kt` | `configureEventLogging()` 全局 + 内部 `resolve<Bot<*>>()` | 改签名为 `configureEventLogging(bot: Bot<*>)`，加账号 tag（`slotId/uin`），**去掉内部 resolve** |
+| 14 | 新增 `gateway/` 模块 | 无 | TokenRegistry、SlotManager、登录流程、持久化、admin 接口、`/gateway/*` 路由 |
 
-### Phase 1：Gateway 核心
+### 9.2 不需要改的
 
-- Gateway 配置、账号/Worker 注册表、SQLite/JSON 持久化；
-- 端口池、Worker 配置生成、启动、探测、停止、重启；
-- 单一对外端口 HTTP 反向代理；
-- Bearer token 解析、hash 查表、内部 token 替换；
-- 基础错误码、管理鉴权、健康检查。
+- `acidify-milky-bridge/.../api/handler/*.kt`（69 个业务 handler）—— 全是 `MilkyContext.(T) -> R`，靠 receiver，不直接引全局；
+- `acidify-core` / `acidify-bot`；
+- `milky/Types.kt`、`transform/*`；
+- `yogurt/tools/gen_openapi.py`（仅在补登录接口时追加 path）。
 
-### Phase 2：Token 登录流程
+### 9.3 关键实现约束
 
-- `login/start`、`login/qrcode`、`login/status`、`login/cancel`；
-- `login_id` 过期、清理临时 Worker、限流；
-- 登录成功签发访问 token（只返回一次）、token hash 持久化；
-- uin 去重与已有账号处理；
-- 已有账号的 token 鉴权重新扫码 `/gateway/qrcode`、`/gateway/status`。
+- `MilkyContext` 的 `eventFlow` 已是 per-instance（`extraBufferCapacity=100`, `DROP_OLDEST`），多 slot 天然各自一条，不串事件；
+- 路由分派必须在**进入 handler 之前**完成 token→slot 解析，未命中的请求不得触碰任何 slot 的 `bot`;
+- `AcidifyClient.pc/android` 的第 4 参是 `CoroutineScope`（并非 `Application` 专用）；单号版传 `this`(Application)，多号版**必须传 `slot.scope`**，`MilkyContext` 也 `by slot.scope`。一个 `embeddedServer` 仍只需一个 `Application`，无需多 server。
 
-### Phase 3：事件流与单一文档
+### 9.4 per-slot 依赖注入策略（已定：显式注入，不用 keyed DI）
 
-- WebSocket `/event` 代理（token in query/header）；
-- SSE `/event` 代理（流式 flush、长连接超时）；
-- 单一 Swagger 与登录接口合并进同一文档；
-- 更新 OpenAPI 鉴权为强制 Bearer；接入现有生成器；
-- 文档脱敏与 Authorize 体验验证。
+**决策：** per-slot 的 `Bot` / `MilkyContext` 一律**显式构造注入**，`acidify-milky-bridge` 与 yogurt 内部不再从 Ktor DI 解析 `Bot<*>`；Ktor DI 仅保留给**进程级单例**（`TokenRegistry`、`SlotManager`、共享 `HttpClient`、gateway 配置）。
 
-### Phase 4：稳定性与安全加固
+**为什么不走 Ktor 的 keyed / `@Named` DI：**
 
-- token 轮换/吊销/多 token、管理接口审计；
-- 登录 DoS 限流、全局 pending 上限、Worker 资源上限；
-- 日志脱敏、TLS/反向代理配置说明；
-- 崩溃恢复、孤儿进程、端口回收、监控指标；
-- 完整验收测试与故障演练。
+1. Ktor DI 容器挂在 `Application` 上（`application.dependencies`），多 slot 共用同一个 `embeddedServer`/`Application`，把 N 个 bot 塞进去本质仍是「进程全局表」——作用域正是本方案要消灭的，只是把单例换成「全局 keyed map」。
+2. `resolve<Bot<*>>()` 全仓有 **7 处**调用点（见下表）；keyed DI 要为每处补一个 key，而 key 只能从 `call.attributes[slot]` 再解析出来，绕一圈回到「传 slot」，纯增样板。
+3. 显式注入把「一个 ctx 只属于一个 bot」变成**编译期事实**；keyed DI 把它降级为运行时字符串匹配，key 传错即静默串号（§11 #1）。为少改 7 个签名把最危险的不变量交给运行时，不划算。
+
+**7 处 `resolve<Bot<*>>()` 的处置（目标：全仓归零，仅 MilkyContext 单号兼容回退保留）：**
+
+| 文件 | 现状 | 改为 |
+|---|---|---|
+| `acidify-milky-bridge/.../MilkyContext.kt` | `init` 内 `resolve<Bot<*>>()` | 构造函数注入 `bot`；`bot` getter 优先返回注入值（仅单号兼容路径回退 DI） |
+| `acidify-milky-bridge/.../event/Webhook.kt` | `dependencies.resolve<Bot<*>>()` | `ctx.bot`（`MilkyContext` 已暴露 `bot` getter） |
+| `acidify-milky-bridge/.../api/LoginProtect.kt` | `application.dependencies.resolve<Bot<*>>()` | `call.attributes[BotSlotKey].ctx.bot` 或 `slot.ctx.isBotOnline` |
+| `yogurt/.../util/SessionStoreUtils.kt` | `dependencies.resolve<Bot<*>>()` | 改为收参 `configureSessionStoreAutoSave(bot: Bot<*>)` |
+| `yogurt/.../util/LoggingUtils.kt` | `dependencies.resolve<Bot<*>>()` | 改为收参 `configureEventLogging(bot: Bot<*>)` |
+| `yogurt/.../debug/FaceDetails.kt` | `application.dependencies.resolve<Bot<*>>()` | 改为收参 `configureDebugFaceDetailsApi(ctx: MilkyContext)`（每 slot 各自挂载或全局关闭） |
+| `yogurt/.../BotBootstrap.kt` | `runBotLogin()` 内 `resolve<Bot<*>>()` | 本就在 slot 内，直接用局部 `bot` 变量 |
+
+**迁移顺序（配合 9.1 依赖序）：** 先 `Paths` 实例化 + `YogurtConfig.load(path)`，再 `buildBot(slot)`，再给 `MilkyContext` 加注入参数并切 test，最后逐一把上表 7 处 `resolve` 清掉；收尾用 `grep -rn "resolve<Bot" .` 断言只剩 `MilkyContext` 单号兼容那一处。
+
+**时序注意：** `MilkyContext.init` 里的 `resolve` 原本在 `ApplicationStarted` 事件时才执行；改为注入后不再依赖该时序。但**单号兼容回退分支**仍走 DI，需在 Phase 0 确认没有在 `ApplicationStarted` 之前访问 `ctx.bot` 的调用点，否则会拿到未初始化的 `lateinit`。
+
+### 9.5 关键实现决策记录（已定，均为 A 方案）
+
+以下 8 项已拍板，实现时不得再改回 B 方案。
+
+| 编号 | 决策点 | 选择 | 落点 |
+|---|---|---|---|
+| A1 | 收集器启动方式 | `slot.start()` 显式 `launch`，**删除 `ApplicationStarted` 依赖**，支持运行时扫码加号 | 9.1 #4/#10、7.4 步骤 3 |
+| A2 | 协程 scope | 每 slot 独立 `SupervisorJob`，传给 `AcidifyClient.pc(scope=...)` 且 `MilkyContext by slot.scope` | 9.1 #3/#4、7.5 |
+| B1 | HttpClient | 进程级共享一个（`ClientConfig.httpClient`），该 client 无 cookie 状态、跨号安全 | 9.1 #3、7.5 |
+| B2 | 配置加载 | `YogurtConfig.load(path)` 只读、去交互式 `readln`、load 内不 `halt` | 9.1 #2 |
+| B3B4 | 全局副作用 | `halt`/banner/10s 延迟/`signApiUrl` 校验下沉 per-slot，故障置 `FAILED`+`last_error`，禁 `halt` | 7.2、7.5、9.1 #11 |
+| B5 | slot 重启 | `slot.stop()` 主动关闭该 slot 名下 `/event` WS/SSE 连接 | 7.3、7.5 |
+| B6 | 插件短路 | Phase 0 先实测 401 是否短路后续插件；不断路则合并为单一 Authorize 插件 | 9.1 #6、12.2 待补 |
+| C | eventFlow replay | 保持无 replay，仅文档写明「晚连丢历史、webhook 与 `/event` 广播互不阻塞」 | 7.5、9.3 |
+
+> 建议在 12.2 增一条验收：**正确/错误 token 下 `/api` 只经过一次 `respond`，不出现二次响应错误**（验证 B6）。
 
 ---
 
 ## 10. 状态、错误码与边界约定
 
-### 10.1 建议的 Gateway 错误码
+### 10.1 Gateway 错误码
 
 | 场景 | HTTP | 建议 retcode | 说明 |
 |---|---:|---:|---|
-| 缺少/非法/已吊销 token | 401 | -401 | 不转发任何 Worker |
-| 未登录 QQ | 200 | -403 | 透传 Worker 返回 |
-| 参数错误/资源不存在 | 按 Worker | -400/-404 | 透传 Worker 返回 |
-| 登录会话不存在/已过期/已取消 | 404/410 | -410 | `login_id` 失效 |
-| 待登录 Worker 达到上限或频率超限 | 429 | -429 | 返回 Retry-After |
-| 重复 QQ 号已存在 | 409 | -409 | 停止临时 Worker |
-| Worker 正在启动/重启/暂不可用 | 503 | -503 | 可返回 Retry-After |
-| Worker 内部错误 | 200 | -500 | 透传 Worker 返回 |
+| 缺少/非法/已吊销 token | 401 | -401 | 不进入任何 handler |
+| 未登录 QQ | 200 | -403 | 透传 slot 返回 |
+| 参数错误/资源不存在 | 按业务 | -400/-404 | 透传 slot 返回 |
+| 登录会话不存在/过期/取消 | 404/410 | -410 | `login_id` 失效 |
+| 待登录 slot 达上限/频率超限 | 429 | -429 | 返回 Retry-After |
+| 重复 QQ 号已存在 | 409 | -409 | 停止临时 slot |
+| slot 正在启动/重连/暂不可用 | 503 | -503 | 可带 Retry-After |
+| slot 内部错误 | 200 | -500 | 透传 slot 返回 |
 
-### 10.2 Worker 运行状态
+### 10.2 Slot 运行状态
 
 ```text
-STARTING         进程已拉起，HTTP 未就绪
-WAITING_QR       未登录，等待扫码（新账号/临时 Worker）
+STARTING         已建 Bot，未登录/未就绪
+WAITING_QR       未登录，等待扫码（新号/临时 slot）
 WAITING_CONFIRM  已扫码，等待手机确认（可选细分）
-ONLINE           /api/get_login_info 成功
-RECONNECTING     登录过但连接暂时断开，Worker 正在自动重连
-LOGIN_REQUIRED   已有账号 session 失效，需要用 token 获取二维码
+ONLINE           connectionState == Online
+RECONNECTING     登录过但暂时断开，ReconnectPolicy 自动重连中
+LOGIN_REQUIRED   已有账号 session 失效，需 token 取二维码
 STOPPING         收到停止信号
 STOPPED          已停止
 FAILED           启动/运行失败（记录 last_error）
@@ -620,33 +655,45 @@ FAILED           启动/运行失败（记录 last_error）
 
 ### 10.3 登录状态轮询幂等性
 
-- `GET /gateway/login/status?login_id=...` 在 `ONLINE` 前可重复调用；
-- 首次进入 `ONLINE` 时生成访问 token 并记录 `token_delivered_at`，响应返回一次 `token`；
-- 后续重复轮询仍返回 `state=online` 及 `uin/nickname`，但**不再包含明文 token**；
-- 客户端若在首次响应丢失时未拿到 token，应通过管理端重新签发/重新登录（实现时必须定义可恢复路径，不能假设响应一定成功送达）。
+- `ONLINE` 前可重复轮询；
+- 首次进入 `ONLINE` 生成 token 并记 `token_delivered_at`，响应返回一次 `token`；
+- 之后重复轮询仍 `state=online` + `uin/nickname`，但**不含明文 token**；
+- 客户端首次响应丢失时，通过管理端重新签发/重新登录恢复（必须定义可恢复路径）。
 
 ---
 
-## 11. 必须特别注意的风险与约束
+## 11. 风险与约束（逐项确认）
 
-以下条目是这个模式上线前必须逐项确认的“坑”，不只是可选项：
-
-1. **Token 配错会静默串号**：URL 看不出账号，客户端拿着 A 的 token 会安全地操作 A 而不是报错。客户端保存 token 后应先调用 `/api/get_login_info` 确认 `uin/nickname`；Gateway 访问日志应记录解析出的内部账号 ID。
-2. **Token 泄漏即账号失陷**：token 同时是鉴权凭证和路由键。必须使用至少 256 bit 高熵随机值，只存 hash，禁止明文写入日志/错误信息/数据库；外部访问必须走 HTTPS 或回环/内网；对 `Authorization`、`access_token` 日志脱敏；支持轮换与吊销。
-3. **不要把 token 放普通 HTTP URL**：仅 WebSocket/SSE 浏览器场景使用 `access_token` query；注意反向代理访问日志、浏览器历史和 Referer；可由 Gateway 对 query 做脱敏。
-4. **未登录的 login/start 是公开攻击面**：必须按 IP/全局限流、限制最大 pending Worker 数、二维码有效期和自动清理临时目录/进程/端口；否则可被刷爆内存、端口和 CPU。
-5. **同一 QQ 号绝不能同时跑两个 Worker**：扫码得到 uin 后必须查重；已存在则销毁临时 Worker，告知客户端使用已有 token 重新登录或由管理员处理；否则两个 Worker 互踢且 session 互相覆盖。
-6. **登录 token 只返回一次**：`login/status` 首次返回明文 token 后必须记录 `token_delivered_at`；响应丢失的恢复路径必须由管理端/重登提供；不要把 token 反复返回。
-7. **Worker 是完整的本机 HTTP API**：必须绑定 `127.0.0.1` 并设置独立内部 token；防火墙禁止外部访问内部端口；Gateway 校验外部 token 后只转发授权账号的 Worker，禁止端口被直接访问。
-8. **Milky 的 file:// 等 URI 能力**：拥有某账号 token 的客户端可以调用该 Worker 的 API（包括读取 Worker 本机文件风险的能力）；对外暴露前应评估客户端可信度，token 权限等同于该账号完整操作权限。
-9. **长连接代理不能按普通 HTTP 处理**：WebSocket 需透传 Upgrade/Connection；SSE 必须流式 flush 且禁止代理缓冲；超时不能把 `/event` 当短请求截断；Gateway 重启/Worker 重启要正确关闭旧连接。
-10. **Gateway 是单点**：用 systemd/Windows 服务/进程守护托管 Gateway，配置自动重启；Gateway 自身挂掉时整个入口不可用，需要监控与恢复。
-11. **孤儿 Worker 与端口/进程冲突**：Gateway 重启必须回收或接管旧 Worker（Windows Job Object / Linux cgroup 或进程组/PID 启动时间核对）；不能重复启动同账号 Worker；端口分配后需确认未占用；Worker 退出码和日志要保留用于排障。
-12. **每个 Worker 有独立 JVM 成本**：账号数增加时内存、启动时间、线程数、端口数线性增长；设置 `-Xmx` 等资源上限；设置全局最大账号数；大量账号时再评估原生二进制或单进程多 Bot。
-13. **Worker 目录与配置隔离**：每 Worker 独立 `worker_id` 目录、`config.json`、`session-store.json`、`qrcode.png`、`worker.log`；不要在 Worker 运行时改写其 `config.json`（Yogurt 启动时会读写并重写配置）；不要跨 Worker 复制 session。
-14. **二维码/登录超时与输入交互**：二维码过期需要刷新或重启临时 Worker；多个 pending 登录的二维码文件不能共用；PC 扫码可并行；Android/Harmony 的 stdin 验证码交互不能并发执行，需要串行或改为 Web 流程。
-15. **Gateway 配置/文档与实际 Worker 必须版本对齐**：Worker 配置版本（当前 `configVersion=3`）、OpenAPI schema 来源 `Types.kt`、Worker jar 版本升级要一起管理；代理只做透明转发，不承担字段转换。
-16. **客户端 token 生命周期管理**：支持每账号多 token、独立吊销、轮换宽限期；账号停用/删除时立即吊销；不要把轮换中的旧 token 继续转发；Gateway 重启后映射必须从持久化恢复。
+1. **Token 配错会静默串号**：URL 看不出账号，拿 A 的 token 会安全操作 A。客户端保存 token 后应先调 `/api/get_login_info` 确认 `uin/nickname`；访问日志记录解析出的 account_id。
+2. **Token 泄漏即账号失陷**：≥256 bit 高熵、只存 hash、禁止明文入日志/错误/DB、强制 HTTPS 或内网、对 `Authorization`/`access_token` 脱敏、支持轮换吊销。
+3. **不要把 token 放普通 HTTP URL**：仅 WS/SSE 浏览器场景用 `access_token` query；注意反代日志、浏览器历史、Referer；Gateway 对 query 脱敏。
+4. **未登录的 login/start 是公开攻击面**：按 IP/全局限流、限制最大 pending slot、二维码有效期、自动清理临时目录 + `bot.shutdown()`；否则可被刷爆内存/CPU。
+5. **同一 QQ 号绝不能同时两个 Bot**：扫码后查 uin 去重，已存在则销毁临时 slot，告知用已有 token 或管理员处理。
+6. **登录 token 只返回一次**：记 `token_delivered_at`；响应丢失的恢复路径由管理端/重登提供。
+7. **进程内 token 权限等同完整账号操作**：Milky 的 `file://` 等 URI 能力意味着持有某账号 token 可读该进程可读文件；对外暴露前评估客户端可信度。
+8. **没有进程级隔离（本方案最大风险）**：
+   - 一个 slot 的 `OutOfMemoryError` 或不可恢复的 native/协议崩溃会拖垮**整个进程、所有账号**；
+   - 缓解：严格 `-Xmx` 预算 + 全局最大账号数 + 每 slot 独立 `SupervisorJob` + 逐事件 try/catch + 监控单号内存；
+   - 若业务要求「一个号崩不影响其他号」的强隔离，应回到多进程方案。
+9. **长连接同进程内共享事件循环**：`/event` 的 WS/SSE 与所有 slot 共用同一 Ktor engine 的 IO/协程池；单个慢消费者或大量 SSE 连接可能影响其他账号。缓解：限制每账号事件连接数、SSE 流控、超时；不再需要「反代不缓冲」这类问题（因为不经过反代）。
+10. **单进程本身就是单点**：进程挂 = 所有账号不可用，需 systemd/Windows 服务守护 + 监控；比多进程方案的「Gateway 单点」更集中。
+11. **无法按账号独立升级/换 jar**：所有账号绑定同一份代码与同一 acidify 版本；多进程方案可单号升级。
+12. **Android/Harmony 首登 stdin 串行**：`readln()` 是进程级 stdin，多号并发验证码必然错乱；必须把 Android 首登串行化，或改 Web 流程（推荐）。
+13. **内存线性增长但无独立上限**：每个 Bot 的缓存、连接、线程叠加在同一 JVM；账号多时需实测并对上限做硬门槛。
+14. **目录/配置隔离**：每 slot 独立 `slot_id` 目录、`config.json`、`session-store*.json`、`qrcode.png`、`slot.log`；不要跨 slot 复制 session；不要在 Bot 运行时改写其 `config.json`（Yogurt 启动会读写并重写）。
+15. **二维码/登录超时**：多 pending 登录的 `qrcode.png` 不能共用（每 slot 独立目录）；PC 扫码可并行，Android 见 #12。
+16. **配置/文档/版本对齐**：`configVersion`、OpenAPI schema 来源 `Types.kt`、acidify 版本统一管理；路由只做分派，不承担字段转换。
+17. **客户端 token 生命周期**：支持每账号多 token、独立吊销、轮换宽限期；停用/删除立即吊销；重启后从持久化恢复映射。
+18. **Webhook 出站是 SSRF 面**：限 `http/https`，默认禁回环/内网/链路本地，确需内网接收时白名单；外部强制 HTTPS。
+19. **Webhook 外发含敏感正文**：接收端必须可信；`accessToken` 加密存储、日志/接口脱敏；禁止打印完整 URL query。
+20. **Webhook 投递不保证送达**：至多一次、无重试、背压丢最旧；关键通知需接收端去重/补偿。
+21. **巡检不能只看进程存活**：需按账号暴露 `uin/nickname/connectionState/最近错误/内存`，否则「进程活着但某号掉线」不可见。
+22. **收集器启动不依赖 `ApplicationStarted`（A1）**：运行时 `login/start` 新建 slot 必须由 `slot.start()` 显式 `launch` 收集器，否则新号收不到事件、`bot` 未初始化。
+23. **scope 必须 per-slot（A2）**：`AcidifyClient.pc(scope=slot.scope)`、`MilkyContext by slot.scope`，禁止传 `Application` scope，否则单号异常波及整进程。
+24. **共享 HttpClient 的前提（B1）**：现 `HttpClient` 只装 `ContentNegotiation`、无 cookie 状态才可跨号共享；将来若加入 per-account cookie/认证态，须改回每 slot 独立。
+25. **共享进程禁 `halt`（B3B4）**：任何 slot 故障置 `FAILED`+`last_error`，不得 `halt()`；`signApiUrl` 缺失只影响该号。
+26. **slot 重启必须断旧 `/event`（B5）**：否则旧连接挂在停止的 slot 上变成僵死流；需维护 slot↔连接映射。
+27. **插件短路待验证（B6）**：`apiAuth`/`apiLoginProtect` 401 后是否短路后续插件需 Phase 0 实测，必要时合并为单一 Authorize 插件，避免二次 `respond`。
 
 ---
 
@@ -654,70 +701,347 @@ FAILED           启动/运行失败（记录 last_error）
 
 ### 12.1 基础功能
 
-- [ ] 只启动 Gateway 一个对外服务，检查监听端口只有 Gateway 的对外端口；Worker 端口只监听 `127.0.0.1`；
-- [ ] Gateway 启动后自动拉起所有启用账号的 Worker，状态可查询；
-- [ ] 新账号通过 `/gateway/login/start` 获取二维码并扫码成功，`login/status` 返回 `online` 及一次性 token；
-- [ ] 同一个 `login_id` 第二次轮询不再返回明文 token；
-- [ ] 使用该 token 调用 `/api/get_login_info` 返回正确 `uin/nickname`；
-- [ ] 使用该 token 调用 `/api/send_group_message` 实际从对应 QQ 号发出；
-- [ ] 通过 `/event?access_token=TOKEN` 只收到该账号的事件，`self_id` 与该账号一致；
-- [ ] 两个账号使用各自 token 在同一 Gateway、同一端口并行操作，互不串号；
-- [ ] 只有一份 `/docs/` 和一份 `/docs/openapi.json`，没有任何账号路径段。
+- [ ] 只启动一个进程、一个对外端口；不存在任何「Worker 端口」；
+- [ ] Gateway 启动后自动拉起所有 `enabled=true` 账号 slot，状态可查询；
+- [ ] 新账号 `/gateway/login/start` → 取二维码 → 扫码成功，`login/status` 返回 `online` 及一次性 token；
+- [ ] 同一 `login_id` 第二次轮询不再返回明文 token；
+- [ ] 用该 token 调 `/api/get_login_info` 返回正确 `uin/nickname`；
+- [ ] 用该 token 调 `/api/send_group_message` 从对应 QQ 号实际发出；
+- [ ] `/event?access_token=TOKEN` 只收到该账号事件，`self_id` 一致；
+- [ ] 两个账号各自 token 在同一进程同一端口并行操作，互不串号；
+- [ ] 只有一份 `/docs/` 与一份 `/docs/openapi.json`，无任何账号路径段。
 
 ### 12.2 认证与安全
 
-- [ ] 无 token、错误 token、已吊销 token 均返回 401，不转发到任何 Worker；
-- [ ] 同一账号可吊销旧 token 并轮换新 token；旧 token 立即失效，新 token 不影响 Worker；
-- [ ] 日志中看不到任何完整 token（Header/query/错误信息均已脱敏）；
-- [ ] 外部无法直连 Worker 内部端口；本机其他进程没有内部 token 也无法调用 Worker；
-- [ ] `POST /gateway/login/start` 超过频率/待登录上限返回 429，超时 Worker 被清理；
-- [ ] 重复扫描已有 QQ 号时临时 Worker 被停止，不产生两个同号 Worker。
+- [ ] 无/错误/已吊销 token 均 401，不进入任何 handler；
+- [ ] 同账号可吊销旧 token 轮换新 token，旧 token 立即失效；
+- [ ] 日志中看不到任何完整 token（Header/query/错误均已脱敏）；
+- [ ] `POST /gateway/login/start` 超频率/待登录上限返回 429，超时 slot 被 `shutdown()` 并清理目录；
+- [ ] 重复扫描已有 QQ 号时临时 slot 被停止，不产生两个同号 Bot。
+- [ ] 正确/错误 token 下 `/api` 只经过一次 `respond`，无二次响应错误（验证 B6 插件短路）。
 
-### 12.3 生命周期与故障恢复
+### 12.3 隔离与故障恢复
 
-- [ ] Worker 被 kill 后 Gateway 自动重启；session 有效时自动恢复在线，原 token 继续可用；
-- [ ] session 失效后用原 token 调 `/gateway/qrcode` 获取新二维码，重新扫码后 token 不变；
-- [ ] Gateway 重启后账号映射、token hash、Worker 目录恢复；旧孤儿 Worker 不被重复启动；
-- [ ] 多个账号同时登录/同时发送消息/同时连接 WebSocket 与 SSE，无串事件、无串请求；
-- [ ] 大请求体/文件上传流式代理正常，无明显截断；
-- [ ] SSE 事件实时到达（无整包缓冲）；WebSocket 长连接稳定性通过测试。
+- [ ] 让某个 slot 触发异常/停止，其他 slot 的 `/api` 与 `/event` 不受影响（协程隔离有效）；
+- [ ] **运行时** `/gateway/login/start` 新建的 slot 能立即收到 `/event` 并向 webhook 推送（验证 A1：不依赖 `ApplicationStarted`）；
+- [ ] slot 重启后，其旧 `/event` WS/SSE 连接被主动关闭，客户端重连后拿到新 slot 的流（验证 B5）；
+- [ ] 单 slot 重启后 session 有效则自动恢复在线，原 token 继续可用；
+- [ ] session 失效后用原 token 调 `/gateway/qrcode` 取新码，重扫后 token 不变；
+- [ ] Gateway 重启后账号映射、token hash、数据目录恢复；
+- [ ] 多账号同时登录/发消息/连 WS+SSE，无串事件、无串请求；
+- [ ] 大请求体/文件上传正常，无明显截断；
+- [ ] SSE 实时到达（无整包缓冲）；WS 长连接稳定；
+- [ ] 压测下记录单进程内存曲线，确认 `-Xmx` 预算足够、未出现跨 slot 拖垮。
 
 ### 12.4 文档
 
-- [ ] Swagger `/docs/` 可以加载唯一的 `openapi.json`；
-- [ ] Authorize 填入某账号 token 后，Try it out 自动附带 `Authorization: Bearer`；
-- [ ] 切换 Authorize token 后，Try it out 路由到另一账号；
-- [ ] 登录辅助接口在文档中有清晰说明（无 Bearer、使用 `login_id`）；
-- [ ] 公开文档不包含管理员接口、不包含任何真实 token。
+- [ ] `/docs/` 加载唯一 `openapi.json`；
+- [ ] Authorize 填 token 后 Try it out 自动带 `Authorization: Bearer`；
+- [ ] 切 token 后路由到另一账号；
+- [ ] 登录辅助接口说明清晰（无 Bearer、用 `login_id`）；
+- [ ] 公开文档不含管理员接口、不含真实 token。
+
+### 12.5 Webhook 事件推送
+
+- [ ] 默认地址配置后，`inherit` 账号事件推到默认地址；
+- [ ] 未配置任何有效地址时安静跳过、不报错；
+- [ ] 账号 `override` 后仅推账号地址，不再推默认；
+- [ ] `DELETE .../webhook` 后回落默认；
+- [ ] 账号 `disabled` 后即使默认启用也不推；
+- [ ] 多账号共用默认地址时，接收端按 `self_id` 区分；
+- [ ] `accessToken` 非空时请求头带 `Authorization: Bearer`，日志无明文；
+- [ ] 接收端不可达/超时仅记日志，不影响其他账号推送与本地 `/event`。
 
 ---
 
-## 13. 待实现时确认的开放问题
+## 13. 实现分期建议
 
-这些不阻塞设计，但开发前/中需要拍板：
+> 不代表当前已实施。
 
-1. Gateway 技术栈：建议选能直接处理 HTTP 流式代理、WebSocket、SSE、子进程管理的方案（如独立 Go 服务或独立进程管理模块；不建议塞进 Worker JVM 内部）。
-2. `login_id` 轮询是否也提供 WebSocket/SSE 登录进度通道，或仅 HTTP 轮询（首版 HTTP 轮询足够）。
-3. Gateway 自身持久化用 SQLite 还是 JSON 文件（账号数少时 JSON + 文件锁也可，但需原子写入）。
-4. 管理员接口的鉴权方式与监听范围（仅本机/内网 + admin token）。
-5. 已登录账号默认是否强制重新扫码（首版建议已有 session 自动恢复，session 失效才重新扫码）。
-6. 是否需要聚合事件流（不建议首版做，`/event` 分 token 直连各账号 Worker 更简单）。
-7. Worker JVM 参数（`-Xmx`、日志级别、启动并发）与最大账号数策略。
+### Phase 0：能力验证（先验证再编码）
+
+- 在**同一 JVM** 内 new 两个 `Bot` 分别登录两个号，验证：互不串事件、session 各自落盘、`connectionState` 独立、内存叠加符合预期；
+- 验证 `MilkyContext` 注入 bot 的兼容改法（构造参数 + 回退 DI）；
+- 验证路由级插件把 slot 写入 `call.attributes` 后，`serve()` 用 slot.ctx 执行正确；
+- 验证 WS/SSE 按 token 选 `eventFlow` 可行；
+- 验证 Android 首登 stdin 串行的实际阻塞行为。
+
+### Phase 1：BotSlot 核心
+
+- `Paths` 实例化、`YogurtConfig.load(path)`、`buildBot(slot)`；
+- `SlotManager`：创建/启动/就绪判定/停止/重启/退避/并发上限；
+- 单端口 server + `TokenRouter` 插件 + slot 注册表；
+- 基础错误码、管理鉴权、健康检查（按账号）。
+
+### Phase 2：Token 登录流程
+
+- `login/start|qrcode|status|cancel`；`login_id` 过期清理；
+- 登录成功签发一次性 token、hash 持久化；uin 去重；
+- 已有账号 token 鉴权重新扫码 `/gateway/qrcode`、`/gateway/status`。
+
+### Phase 3：事件流与单一文档
+
+- `/event` WS/SSE 按 token 选 slot.eventFlow；
+- 单份 Swagger 与登录接口合并；
+- OpenAPI 强制 Bearer；更新生成器。
+
+### Phase 4：稳定性与安全加固
+
+- token 轮换/吊销/多 token、admin 审计；
+- 登录限流、pending 上限、账号数上限、内存监控；
+- 日志脱敏、TLS/反代说明、崩溃恢复；
+- 完整验收与故障演练（含单 slot 崩溃不扩散验证）。
 
 ---
 
-## 14. 附：现有可复用资产与参考文件
+## 14. Webhook 事件推送设计
 
-- Worker 可执行包：`E:\project\ai-qq\yogurt-jvm\build\libs\yogurt-jvm-all.jar`
-- 现有单账号启动与路由：`yogurt/src/commonMain/kotlin/YogurtApp.kt`、`BotBootstrap.kt`、`Paths.kt`
-- 配置模型：`yogurt/src/commonMain/kotlin/config/*.kt`
-- Milky API 与事件类型（OpenAPI 的 schema 来源）：`acidify-milky-bridge/src/commonMain/kotlin/milky/Types.kt`
-- Milky 路由挂载：`acidify-milky-bridge/src/commonMain/kotlin/Configure.kt`
-- Milky 鉴权/事件流：`acidify-milky-bridge/src/commonMain/kotlin/api/Auth.kt`、`event/Auth.kt`、`event/WebSocket.kt`、`event/SSE.kt`
-- 单一 Swagger 现有生成器：`yogurt/tools/gen_openapi.py`
-- 现有 Swagger 资源：`yogurt/src/jvmMain/resources/swagger/`
-- 当前已实测可用的单账号 API / 文档：
-  - API：`http://127.0.0.1:3000/api/...`
-  - 文档：`http://127.0.0.1:3000/docs/`
+### 14.1 目标与范围
 
-> 文档结束。再次强调：当前仅产出设计文档，尚未开始改造；后续实施前请按第 9 节 Phase 0 先验证当前 Worker 的二维码、session 重启、探测和长连接代理行为。
+在不改变现有 Milky 事件结构的前提下，**默认通过 Webhook 推送事件**：把某账号事件（消息接收、撤回、群/好友变更、离线等）以 HTTP POST 推送到外部服务。`/event`（WS/SSE）仍保留给需实时直连的客户端，不是默认通知路径。配置两层：
+
+- **全局默认推送地址**：网关级唯一，所有「跟随默认」账号共用；
+- **账号级覆盖**：账号可单独设自己的地址，设置后仅推该账号；取消后回落默认。
+
+> 复用现有 slot 侧 webhook 能力（`milky.webhook.endpoints` + `event/Webhook.kt`）。Gateway 只负责「默认/覆盖」解析与下发，不新增事件转发链路。
+
+### 14.2 配置模型
+
+全局默认配置（`gateway.json` / `gateway.db`）：
+
+```jsonc
+{ "webhook": { "enabled": true, "url": "", "accessToken": "" } }
+```
+
+账号覆盖字段（并入 Account 记录，见 6.1）：
+
+```text
+webhook_mode          inherit | override | disabled   // 缺省 inherit
+webhook_url           仅 override 有效
+webhook_access_token  仅 override 有效
+```
+
+三态语义：
+
+| webhook_mode | 生效推送地址 | 说明 |
+|---|---|---|
+| `inherit`（默认） | 全局默认（默认 `enabled` 且 `url` 非空） | 跟随默认；默认未启用则本账号不推送 |
+| `override` | 账号 `webhook_url` | 忽略默认 |
+| `disabled` | 无 | 显式关闭；默认启用也不推 |
+
+「取消设置」＝ 账号改回 `inherit` 并清空覆盖字段，生效地址回落默认。
+
+### 14.3 生效配置解析
+
+```text
+resolve(account):
+  if account.webhook_mode == disabled: return none
+  if account.webhook_mode == override and account.webhook_url != "":
+      return { url: account.webhook_url, accessToken: account.webhook_access_token, source: "account" }
+  if default.enabled and default.url != "":
+      return { url: default.url, accessToken: default.accessToken, source: "default" }
+  return none
+```
+
+结果附带 `source`（`account` / `default` / `none`）便于排障。
+
+### 14.4 下发到 slot
+
+Gateway 生成/更新某账号 slot 的 `config.json` 时写入：
+
+```jsonc
+"milky": { "webhook": { "endpoints": [ { "url": "<生效 url>", "accessToken": "<生效 token>" } ] } }
+```
+
+- 生效地址存在 → 写单项 `endpoints`；不存在 → `"endpoints": []`；
+- slot 内 `event/Webhook.kt` 订阅**自己的** `ctx.eventFlow`，把每个事件 POST 到该 URL，`accessToken` 非空时附加 `Authorization: Bearer`；
+- **生效时机**：webhook 配置在 slot 的 `config.json`，修改默认/覆盖后须 `slot.stop()` → 重写 config → `slot.start()` 生效；严禁在 Bot 运行时并发改写其 `config.json`。可选优化：仅当生效地址实际变化时才重启该 slot。
+
+### 14.5 推送报文格式
+
+请求：`POST <webhook.url>`，头 `Content-Type: application/json`，可选 `Authorization: Bearer <accessToken>`。
+
+报文体＝与 `/event` 完全一致的 Milky `Event` JSON（`event_type` 判别，含 `time`、`self_id`、`data`）：
+
+```json
+{
+  "event_type": "message_receive",
+  "time": 1735600000,
+  "self_id": 10001,
+  "data": { "...": "同 /event 的 IncomingMessage 结构，字段不变" }
+}
+```
+
+- 多账号共用默认地址时接收端用 `self_id` 区分；
+- 字段与 `/event`、SSE、WS 完全一致，接收端复用同一套解析。
+
+### 14.6 投递语义（沿用现有实现）
+
+`event/Webhook.kt` 现有行为：
+
+- 每 endpoint 独立收集器，慢接收端不阻塞其他 endpoint；
+- 每 endpoint 最多 16 并发在途（`WEBHOOK_MAX_IN_FLIGHT_PER_ENDPOINT = 16`），达上限收集器挂起、`eventFlow` 按 `DROP_OLDEST` 丢最旧；
+- 连接超时 5s、请求超时 15s；
+- 发送失败仅记日志、**不重试**；整体**至多一次、尽力而为**。
+
+普通通知可用；「不能丢」的关键业务需接收端去重/补偿，或后续加可靠队列。
+
+### 14.7 管理接口（不进公开 Swagger）
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /gateway/admin/webhook/default` | 读全局默认 |
+| `PUT /gateway/admin/webhook/default` | 设/改全局默认 |
+| `GET /gateway/admin/accounts/{account_id}/webhook` | 读账号覆盖及生效结果（含 `source`） |
+| `PUT /gateway/admin/accounts/{account_id}/webhook` | 设账号覆盖 |
+| `DELETE /gateway/admin/accounts/{account_id}/webhook` | 取消覆盖，回落默认 |
+
+变更后按 14.4 重建并重启受影响 slot；响应体返回 `effective { url, source }`。
+
+### 14.8 安全与风险
+
+- **敏感内容默认外发**：默认启用即主动外发事件正文，接收端必须可信；外部地址强制 HTTPS；不需要时显式 `disabled` 或清空默认 `url`；
+- **SSRF**：限 `http/https`，默认禁回环/内网/链路本地，确需内网时白名单；
+- **accessToken 保密**：加密存储、日志/接口脱敏，禁止打印完整 URL query；
+- **配置即代码**：默认/覆盖写入 slot `config.json`，注意权限、不与 Bot 并发写；
+- **投递不保证**：至多一次、无重试、背压丢最旧。
+
+---
+
+## 15. 附：现有可复用资产与参考文件
+
+- 单账号启动与路由：`yogurt/src/commonMain/kotlin/YogurtApp.kt`、`BotBootstrap.kt`、`Paths.kt`、`Main.kt`
+- 配置模型：`yogurt/src/commonMain/kotlin/config/*.kt`（`YogurtConfig.kt`、`ProtocolConfig.kt`、`MilkyConfig.kt`、`WebhookConfig.kt` 等）
+- session / 日志 / 平台工具：`yogurt/src/commonMain/kotlin/util/SessionStoreUtils.kt`、`LoggingUtils.kt`、`PlatformUtils.kt`
+- Milky API 与事件类型（OpenAPI schema 来源）：`acidify-milky-bridge/src/commonMain/kotlin/milky/Types.kt`
+- Milky 路由挂载与 ctx：`acidify-milky-bridge/src/commonMain/kotlin/Configure.kt`、`MilkyContext.kt`
+- Milky 业务 handler（69 个，均 `MilkyContext.(T)->R`，不改）：`acidify-milky-bridge/src/commonMain/kotlin/api/handler/*.kt`、`api/HttpRoutes.kt`
+- Milky 鉴权/事件流：`acidify-milky-bridge/src/commonMain/kotlin/api/Auth.kt`、`api/LoginProtect.kt`、`event/Auth.kt`、`event/WebSocket.kt`、`event/SSE.kt`、`event/Webhook.kt`
+- 单一 Swagger 生成器与资源：`yogurt/tools/gen_openapi.py`、`yogurt/src/jvmMain/resources/swagger/`
+- 协议与 Bot 运行时（多实例安全，无需改）：`acidify-core/`、`acidify-bot/`
+
+---
+
+## 16. v2 修订：账号区分为「访问 token 唯一机制」与实现落点核对
+
+> 本节为 v2 修订新增，用于（1）把「按 token 区分账号」定为唯一方案，（2）记录对照代码后的实现落点与关键骨架。协议核心（`acidify-core` / `acidify-bot`）与 69 个业务 handler 均不改。
+
+### 16.1 为什么只能用 token，而不是 `self_id` 或 URL 账号路径
+
+1. **Milky 1.4 的 API 请求体没有 `self_id` 字段**：`milky/Types.kt` 里 `self_id` 只出现在 `Event` 各子类型（如 `Event.MessageReceive.selfId`），而所有 `ApiEndpoint.*Input`（如 `SendGroupMessageInput` 仅含 `group_id` / `message`）都不含账号标识。因此「客户端在请求体里带 `self_id`」在本仓协议 DTO 上并不存在，除非篡改自动生成的类型，不可取。
+2. **`self_id` 只能路由、不能认证**：即便另加一个 `X-Self-Id` 头，它也证明不了调用者对该账号有权限——任何人填别人的 uin 都能冒充。token 同时承担「认证 + 路由」双职责，天然堵住串号；`self_id` 放行等于把越权当默认。
+3. **URL 账号路径（`/accounts/<id>/...`）** 与「单端口、单 base URL、单份 Swagger」目标冲突，且把账号暴露在访问日志与浏览器历史里。
+
+**结论（收敛决议）：** 入站唯一用 `Authorization: Bearer <token>`（HTTP）与 `?access_token=<token>`（WS / SSE）区分账号；`self_id` 只作为**出站事件**里的账号标识，**绝不作为入站路由依据**。此前讨论的 `X-Self-Id` 请求头方案作废。
+
+### 16.2 实现落点核对（对照当前代码，2026-12-31）
+
+| 项 | 文档旧述 | 代码实况（已核对） |
+|---|---|---|
+| 业务 handler 数 | 69 | ✅ `api/HttpRoutes.kt` 的 `apiHandlers` 恰为 69 项 |
+| `resolve<Bot<*>>()` 调用点 | 7 处 | ✅ 7 处：`MilkyContext.kt:50`、`api/LoginProtect.kt:14`、`event/Webhook.kt:37`、`debug/FaceDetails.kt:10`、`util/LoggingUtils.kt:117`、`util/SessionStoreUtils.kt:45`、`BotBootstrap.kt:85` |
+| 当前 token 比较 | `!=` 字符串比较 | ✅ `api/Auth.kt:14`、`event/Auth.kt:15-16` 均为 `!= "Bearer ${ctx.httpAccessToken}"` / `!= ctx.httpAccessToken`（应改哈希查表 + 常量时间比较） |
+| `Paths` | 固定文件名 object | ✅ `Paths.kt:5` `object Paths`，`config.json` / `session-store.json` / `qrcode.png` 相对 CWD |
+| Bot 在线判定 | 未知 | ✅ 可直接读 `Bot.isOnline`（`Bot.kt:82`）与 `client.connectionState`（`AcidifyClient.kt:81`），无需 HTTP 轮询 |
+| 上下文接收者载体 | — | ✅ 仓库已用 `context(expr){ }` 引入上下文（`YogurtApp.kt:121`、`MediaSourceScope.kt:43`），多 slot 分派可直接复用 |
+
+### 16.3 关键代码骨架（token → BotSlot）
+
+> 以下为落地骨架，接口名以仓库现状为准；正式实现时按 §9 顺序落文件，并保持 69 个 handler 与 `Types.kt` 不变。
+
+**(a) 路由属性键与 slot（`acidify-milky-bridge`）**
+
+```kotlin
+package org.ntqqrev.acidify.milky
+
+import io.ktor.util.AttributeKey
+import org.ntqqrev.acidify.bot.Bot
+
+/** 每个在册账号一个实例：Bot + 自己的 MilkyContext + 独立 scope。 */
+public class BotSlot(
+    public val accountId: Long,
+    public val bot: Bot<*>,
+    public val ctx: MilkyContext,
+)
+
+public val BotSlotKey: AttributeKey<BotSlot> = AttributeKey("acidify.BotSlot")
+```
+
+**(b) token 注册表（进程级；只存 hash，不存明文）**
+
+```kotlin
+public class TokenRegistry(
+    private val byHash: MutableMap<String, BotSlot> = mutableMapOf(),
+) {
+    public fun bind(token: String, slot: BotSlot) { byHash[sha256Hex(token)] = slot }
+    public fun revoke(token: String) { byHash.remove(sha256Hex(token)) }
+    /** 未命中返回 null —— 调用方必须 401，禁止回落默认账号。 */
+    public fun lookup(token: String): BotSlot? = byHash[sha256Hex(token)]
+}
+```
+
+`sha256Hex` 用仓库既有 hash（`internal.crypto.hash.SHA256`）或 KMP 等价实现；查表用哈希等值匹配（哈希本身不暴露 token，如要求严格常量时间，再对哈希做 constant-time 比较）。
+
+**(c) 鉴权 + 路由插件（替换 `api/Auth.kt` / `event/Auth.kt` 的 `!=` 比较）**
+
+```kotlin
+// /api：只认 Authorization: Bearer
+val raw = call.request.headers["Authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
+// /event：Header 或 ?access_token=（浏览器 WS/SSE 不能设 Header）
+val token = raw.ifEmpty { call.request.queryParameters["access_token"].orEmpty() }
+val slot = registry.lookup(token)
+    ?: return@onCall call.respond(HttpStatusCode.Unauthorized) // 不写日志明文 token
+val _ = call.attributes.put(BotSlotKey, slot)
+```
+
+**(d) `serve()` 用 `slot.ctx` 执行业务（handler 不动）**
+
+```kotlin
+val slot = call.attributes[BotSlotKey]                 // 由 TokenRouter 写入
+if (slot.bot.connectionState.value !is ConnectionState.Online) {
+    return@post call.respond(ApiGeneralResponse("failed", -403, "Bot is not logged in"))
+}
+result = context(slot.ctx) {                            // 引入 MilkyContext 上下文接收者
+    withMediaSourceScope(onDisposeFailure = { s, e ->
+        slot.ctx.bot.client.createLogger("HttpModule").e(e) { "释放 $s 失败" }
+    }) {
+        handler.handleRaw(rawPayload)                   // receiver = slot.ctx，69 个 handler 原样
+    }
+}
+```
+
+**(e) `MilkyContext` 支持显式注入 bot + scope（去掉 `ApplicationStarted` 依赖）**
+
+```kotlin
+public open class MilkyContext(
+    /* 现有参数 application/implName/... 保留 */
+    injectedBot: Bot<*>? = null,
+    scope: CoroutineScope? = null,
+) : CoroutineScope by (scope ?: application) {
+    private var _bot: Bot<*>? = injectedBot
+    public val bot: Bot<*> get() = _bot ?: error("MilkyContext.bot 尚未注入")
+    /** 由 slot.start() 显式调用；运行时扫码新建的 slot 不再等 ApplicationStarted。 */
+    public fun startCollectors(onEvent: suspend (org.ntqqrev.milky.Event) -> Unit) {
+        val b = bot
+        launch { b.events.collect { transformBotEvent(b, it)?.let { e -> onEvent(e) } } }
+    }
+}
+```
+
+### 16.4 收敛清单
+
+- **账号区分**：仅 token（`Bearer` / `access_token`）→ 进程内 `BotSlot`；`self_id` 仅用于出站事件标识。
+- **不引入**：`X-Self-Id` 请求头、`/accounts/<id>/` 路径前缀、内部 Worker token、反向代理。
+- **不改变**：Milky API 输入输出结构、`milky/Types.kt`、69 个 handler、`acidify-core` / `acidify-bot`。
+
+---
+
+## 修订记录
+
+| 版本 | 日期 | 变更 |
+|---|---|---|
+| v1 | — | 初版设计稿（单进程多 Bot、token 路由）。 |
+| v2 | 2026-12-31 | 明确「访问 token 为账号区分唯一机制」，废弃 `X-Self-Id` 请求头方案；新增 §16 代码落点核对与骨架；修正 §9.1 #7 的 ctx 注入写法为 `context(slot.ctx){ ... }`。 |
+| v3 | 2026-12-31 | 落地 Phase 0/1：`Paths` 实例化、`GatewayConfig`（accounts + 每账号 token）、`BotSlot`/`TokenRegistry`/`BotSlotKey`、`MilkyContext` 注入 bot+scope+`startCollectors()`、`apiAuth`/`eventAuth` 按 token 写 `call.attributes`、`serve` 用 `context(slot.ctx)` 分派、per-slot session/日志/webhook；`:acidify-milky-bridge:compileKotlinJvm`、`:yogurt:compileKotlinJvm`、`:yogurt-jvm:compileKotlin` 均通过。 |
+
+> 文档结束。当前仅产出设计文档，尚未开始改造；实施前请按第 9 节、第 13 节 Phase 0 先在单 JVM 内验证「多 Bot 并行登录 + 路由分派 + 事件隔离 + 内存预算」再进入编码。

@@ -25,14 +25,16 @@ public open class MilkyContext(
     public val reportSelfMessage: Boolean,
     public val uriResolver: suspend (uri: String) -> MediaSource,
     public val codec: Codec,
-) : CoroutineScope by application {
+    injectedBot: Bot<*>? = null,
+    scope: CoroutineScope? = null,
+) : CoroutineScope by (scope ?: application) {
+    private var _bot: Bot<*>? = injectedBot
+
     public val bot: Bot<*>
-        get() = _bot
+        get() = _bot ?: error("MilkyContext.bot is not initialized")
 
     public val isBotOnline: Boolean
-        get() = ::_bot.isInitialized && _bot.client.connectionState.value is ConnectionState.Online
-
-    private lateinit var _bot: Bot<*>
+        get() = _bot?.client?.connectionState?.value is ConnectionState.Online
 
     public class WebhookEndpoint(
         public val url: String,
@@ -45,20 +47,34 @@ public open class MilkyContext(
     )
 
     init {
-        val _ = application.monitor.subscribe(ApplicationStarted) {
-            val _ = launch {
-                _bot = application.dependencies.resolve<Bot<*>>()
-                val logger = bot.client.createLogger("MilkyContext")
-                bot.events.collect {
-                    try {
-                        val milkyEvent = transformBotEvent(it) ?: return@collect
-                        eventFlow.emit(milkyEvent)
-                    } catch (e: Exception) {
-                        if (e is CancellationException) {
-                            currentCoroutineContext().ensureActive()
-                        }
-                        logger.w(e) { "处理事件 ${it::class.simpleName} 时发生错误" }
+        // 单号兼容：未显式注入 bot 时，沿用 ApplicationStarted + DI 解析的旧行为。
+        if (injectedBot == null) {
+            val _ = application.monitor.subscribe(ApplicationStarted) {
+                val _ = launch {
+                    _bot = application.dependencies.resolve<Bot<*>>()
+                    startCollectors()
+                }
+            }
+        }
+    }
+
+    /**
+     * 显式启动事件收集器。多账号场景由每个 slot 在 `start()` 中调用，不依赖 ApplicationStarted，
+     * 因此运行期扫码新建的 slot 也能立即收到事件。
+     */
+    public fun startCollectors() {
+        val b = bot
+        val logger = b.client.createLogger("MilkyContext")
+        launch {
+            b.events.collect {
+                try {
+                    val milkyEvent = transformBotEvent(it) ?: return@collect
+                    eventFlow.emit(milkyEvent)
+                } catch (e: Exception) {
+                    if (e is CancellationException) {
+                        currentCoroutineContext().ensureActive()
                     }
+                    logger.w(e) { "处理事件 ${it::class.simpleName} 时发生错误" }
                 }
             }
         }
