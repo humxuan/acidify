@@ -20,6 +20,12 @@ data class GatewayConfig(
     val security: SecurityConfig = SecurityConfig(),
     val debug: DebugConfig = DebugConfig(),
     val milky: MilkyConfig = MilkyConfig(),
+    /** 引导式登录使用的全局默认签名服务地址（新账号登录用；为空时回退到第一个账号的 protocol.signApiUrl）。 */
+    val signApiUrl: String = "",
+    /** 引导式登录使用的全局默认签名 token（PC/Lagrange）。 */
+    val pcLagrangeSignToken: String = "",
+    /** 可选签名服务 HTTP 代理。 */
+    val signApiHttpProxy: String = "",
     val accounts: List<GatewayAccount> = emptyList(),
 ) {
     companion object {

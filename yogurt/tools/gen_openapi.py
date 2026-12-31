@@ -661,27 +661,110 @@ def build_openapi() -> dict[str, Any]:
     }
 
     # ---- 网关：登录 / Webhook 管理（Bearer token 决定账号）----
-    for gt in ("网关登录", "网关 Webhook"):
+    for gt in ("网关", "网关登录", "网关 Webhook"):
         if gt not in tag_order:
             tag_order.append(gt)
 
     def _json_resp(desc: str) -> dict[str, Any]:
         return {"description": desc, "content": {"application/json": {"schema": {"type": "object"}}}}
 
-    paths["/gateway/login"] = {
-        "post": {
-            "tags": ["网关登录"],
-            "summary": "手动触发某账号扫码登录并返回二维码路径",
-            "operationId": "GatewayLogin",
-            "description": (
-                "用账号的访问 token(Authorization: Bearer) 触发该账号登录。"
-                "已在线返回 data.status=already_online；否则 data.status=login_started，二维码写入 data.qrcode_path 指向的 PNG。"
-                "仅当本地存在 session 时进程启动才会自动登录；无 session 或自动登录失败时需调用本接口手动触发。"
-            ),
+    paths["/healthz"] = {
+        "get": {
+            "tags": ["网关"],
+            "summary": "健康检查",
+            "operationId": "Healthz",
+            "security": [],
+            "responses": {"200": _json_resp("status=ok，accounts=已注册账号数")},
+        }
+    }
+
+    paths["/gateway/status"] = {
+        "get": {
+            "tags": ["网关"],
+            "summary": "当前 token 对应账号的状态",
+            "operationId": "GatewayStatus",
             "security": [{"bearerAuth": []}],
             "responses": {
-                "200": _json_resp("status=login_started 或 already_online"),
+                "200": _json_resp("uin、online"),
                 "401": {"description": "缺少或错误的 Authorization: Bearer <账号token>"},
+            },
+        }
+    }
+
+    paths["/gateway/qrcode"] = {
+        "get": {
+            "tags": ["网关"],
+            "summary": "重新获取当前账号二维码 PNG（session 失效时重登用，需 token）",
+            "operationId": "GatewayQrcode",
+            "security": [{"bearerAuth": []}],
+            "responses": {
+                "200": {"description": "image/png 二维码", "content": {"image/png": {"schema": {"type": "string", "format": "binary"}}}},
+                "401": {"description": "缺少或错误的 Authorization: Bearer <账号token>"},
+                "403": {"description": "已在线，无需扫码"},
+                "503": {"description": "未能生成二维码"},
+            },
+        }
+    }
+
+    paths["/gateway/login/start"] = {
+        "post": {
+            "tags": ["网关登录"],
+            "summary": "开始一次扫码登录（引导式，无需 token）",
+            "operationId": "GatewayLoginStart",
+            "description": "创建一个临时登录会话并开始扫码，返回 login_id 与二维码/轮询地址；登录成功后由 status 一次性返回签发的账号 token。",
+            "security": [],
+            "responses": {
+                "200": _json_resp("login_id、state、qrcode_url、poll_url"),
+                "400": {"description": "未配置签名服务 signApiUrl"},
+            },
+        }
+    }
+
+    paths["/gateway/login/qrcode"] = {
+        "get": {
+            "tags": ["网关登录"],
+            "summary": "登录二维码 PNG（无需 token，凭 login_id）",
+            "operationId": "GatewayLoginQrcode",
+            "security": [],
+            "parameters": [
+                {"name": "login_id", "in": "query", "required": True, "schema": {"type": "string"}},
+            ],
+            "responses": {
+                "200": {"description": "image/png 二维码", "content": {"image/png": {"schema": {"type": "string", "format": "binary"}}}},
+                "404": {"description": "login_id 不存在或已过期"},
+                "425": {"description": "二维码尚未就绪（state 仍在等待）"},
+            },
+        }
+    }
+
+    paths["/gateway/login/status"] = {
+        "get": {
+            "tags": ["网关登录"],
+            "summary": "轮询登录状态；online 时一次性返回账号 token（无需 token，凭 login_id）",
+            "operationId": "GatewayLoginStatus",
+            "security": [],
+            "parameters": [
+                {"name": "login_id", "in": "query", "required": True, "schema": {"type": "string"}},
+            ],
+            "responses": {
+                "200": _json_resp("state、uin?、nickname?、token?（仅 online 首次返回一次）、qrcode_url"),
+                "404": {"description": "login_id 不存在或已过期"},
+            },
+        }
+    }
+
+    paths["/gateway/login/cancel"] = {
+        "post": {
+            "tags": ["网关登录"],
+            "summary": "取消登录（无需 token，凭 login_id）",
+            "operationId": "GatewayLoginCancel",
+            "security": [],
+            "parameters": [
+                {"name": "login_id", "in": "query", "required": True, "schema": {"type": "string"}},
+            ],
+            "responses": {
+                "200": _json_resp("state=CANCELED"),
+                "404": {"description": "login_id 不存在或已过期"},
             },
         }
     }
