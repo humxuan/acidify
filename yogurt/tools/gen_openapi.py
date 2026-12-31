@@ -660,6 +660,77 @@ def build_openapi() -> dict[str, Any]:
         }
     }
 
+    # ---- 网关：登录 / Webhook 管理（Bearer token 决定账号）----
+    for gt in ("网关登录", "网关 Webhook"):
+        if gt not in tag_order:
+            tag_order.append(gt)
+
+    def _json_resp(desc: str) -> dict[str, Any]:
+        return {"description": desc, "content": {"application/json": {"schema": {"type": "object"}}}}
+
+    paths["/gateway/login"] = {
+        "post": {
+            "tags": ["网关登录"],
+            "summary": "手动触发某账号扫码登录并返回二维码路径",
+            "operationId": "GatewayLogin",
+            "description": (
+                "用账号的访问 token(Authorization: Bearer) 触发该账号登录。"
+                "已在线返回 data.status=already_online；否则 data.status=login_started，二维码写入 data.qrcode_path 指向的 PNG。"
+                "仅当本地存在 session 时进程启动才会自动登录；无 session 或自动登录失败时需调用本接口手动触发。"
+            ),
+            "security": [{"bearerAuth": []}],
+            "responses": {
+                "200": _json_resp("status=login_started 或 already_online"),
+                "401": {"description": "缺少或错误的 Authorization: Bearer <账号token>"},
+            },
+        }
+    }
+
+    paths["/gateway/webhook"] = {
+        "get": {
+            "tags": ["网关 Webhook"],
+            "summary": "读取当前账号的 webhook 配置（账号覆盖 / 全局默认 / 生效值）",
+            "operationId": "GetGatewayWebhook",
+            "security": [{"bearerAuth": []}],
+            "responses": {
+                "200": _json_resp("account_override / global_default / effective 三个数组，元素为 {url, accessToken}"),
+                "401": {"description": "缺少或错误的 Authorization: Bearer <账号token>"},
+            },
+        },
+        "put": {
+            "tags": ["网关 Webhook"],
+            "summary": "设置当前账号的 webhook 覆盖（持久化到 config.json，重启后生效）",
+            "operationId": "PutGatewayWebhook",
+            "security": [{"bearerAuth": []}],
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "接收 Milky Event JSON 的 HTTP(S) 地址"},
+                        "accessToken": {"type": "string", "description": "可选，非空时以 Authorization: Bearer 发送"},
+                    },
+                    "required": ["url"],
+                }}},
+            },
+            "responses": {
+                "200": _json_resp("status=saved，restart_required=true"),
+                "400": {"description": "url 为空"},
+                "401": {"description": "缺少或错误的 Authorization: Bearer <账号token>"},
+            },
+        },
+        "delete": {
+            "tags": ["网关 Webhook"],
+            "summary": "清除当前账号的 webhook 覆盖，回落到全局默认（持久化，重启后生效）",
+            "operationId": "DeleteGatewayWebhook",
+            "security": [{"bearerAuth": []}],
+            "responses": {
+                "200": _json_resp("status=cleared，restart_required=true"),
+                "401": {"description": "缺少或错误的 Authorization: Bearer <账号token>"},
+            },
+        },
+    }
+
     openapi: dict[str, Any] = {
         "openapi": "3.0.3",
         "info": {

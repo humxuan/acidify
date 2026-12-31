@@ -11,6 +11,7 @@ import io.ktor.server.engine.*
 import io.ktor.server.plugins.contentnegotiation.*
 import io.ktor.server.plugins.cors.routing.*
 import io.ktor.server.plugins.di.*
+import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import io.ktor.server.sse.*
@@ -23,7 +24,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.ntqqrev.acidify.ConnectionState
 import org.ntqqrev.acidify.bot.AutoFetchIdentityResolver
@@ -41,6 +49,7 @@ import org.ntqqrev.milky.milkyPackageVersion
 import org.ntqqrev.milky.milkyVersion
 import org.ntqqrev.yogurt.config.GatewayAccount
 import org.ntqqrev.yogurt.config.GatewayConfig
+import org.ntqqrev.yogurt.config.WebhookEndpoint
 import org.ntqqrev.yogurt.debug.configureDebugFaceDetailsApi
 import org.ntqqrev.yogurt.util.*
 import kotlin.time.Duration.Companion.milliseconds
@@ -48,6 +57,8 @@ import kotlin.time.Duration.Companion.milliseconds
 object YogurtApp {
     val config: GatewayConfig = GatewayConfig.loadOrCreate()
     val t: Terminal = Terminal(ansiLevel = config.logging.ansiLevel)
+    // 运行期可被 webhook 覆盖接口改写并持久化（实际生效仍需重启，见接口说明）。
+    private var liveConfig: GatewayConfig = config
 
     fun createServer(): EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration> =
         embeddedServer(
@@ -196,6 +207,85 @@ object YogurtApp {
                         )
                     )
                 }
+                route("/gateway/webhook") {
+                    get {
+                        val token = bearerToken(call)
+                        val slot = registry.lookup(token)
+                        if (slot == null) {
+                            call.respond(ApiGeneralResponse(status = "failed", retcode = -401, message = "Invalid or missing access token"))
+                            return@get
+                        }
+                        val account = liveConfig.accounts.firstOrNull { it.token == token }?.webhookEndpoints ?: emptyList()
+                        val global = liveConfig.milky.webhook.endpoints
+                        val effective = account.ifEmpty { global }
+                        call.respond(
+                            ApiGeneralResponse(
+                                status = "ok",
+                                retcode = 0,
+                                data = buildJsonObject {
+                                    put("account_override", account.toWebhookJson())
+                                    put("global_default", global.toWebhookJson())
+                                    put("effective", effective.toWebhookJson())
+                                    put("note", "webhook 配置在启动时加载，修改后需重启生效")
+                                },
+                            )
+                        )
+                    }
+                    put {
+                        val token = bearerToken(call)
+                        if (registry.lookup(token) == null) {
+                            call.respond(ApiGeneralResponse(status = "failed", retcode = -401, message = "Invalid or missing access token"))
+                            return@put
+                        }
+                        val body = call.receive<JsonElement>().jsonObject
+                        val url = body["url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val accessToken = body["accessToken"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        if (url.isBlank()) {
+                            call.respond(ApiGeneralResponse(status = "failed", retcode = -400, message = "url 不能为空"))
+                            return@put
+                        }
+                        val newList = listOf(WebhookEndpoint(url = url, accessToken = accessToken))
+                        liveConfig = liveConfig.copy(
+                            accounts = liveConfig.accounts.map {
+                                if (it.token == token) it.copy(webhookEndpoints = newList) else it
+                            },
+                        )
+                        GatewayConfig.save(liveConfig)
+                        call.respond(
+                            ApiGeneralResponse(
+                                status = "ok",
+                                retcode = 0,
+                                data = buildJsonObject {
+                                    put("status", "saved")
+                                    put("restart_required", true)
+                                },
+                            )
+                        )
+                    }
+                    delete {
+                        val token = bearerToken(call)
+                        if (registry.lookup(token) == null) {
+                            call.respond(ApiGeneralResponse(status = "failed", retcode = -401, message = "Invalid or missing access token"))
+                            return@delete
+                        }
+                        liveConfig = liveConfig.copy(
+                            accounts = liveConfig.accounts.map {
+                                if (it.token == token) it.copy(webhookEndpoints = emptyList()) else it
+                            },
+                        )
+                        GatewayConfig.save(liveConfig)
+                        call.respond(
+                            ApiGeneralResponse(
+                                status = "ok",
+                                retcode = 0,
+                                data = buildJsonObject {
+                                    put("status", "cleared")
+                                    put("restart_required", true)
+                                },
+                            )
+                        )
+                    }
+                }
                 val rawPrefix = config.http.prefix.ifEmpty { "/" }
                 val prefix = if (rawPrefix == "/") "/" else rawPrefix.removeSuffix("/")
                 route(prefix) {
@@ -239,4 +329,16 @@ object YogurtApp {
                 }
             }
         }
+}
+
+private fun bearerToken(call: io.ktor.server.application.ApplicationCall): String =
+    call.request.headers["Authorization"]?.removePrefix("Bearer ")?.trim().orEmpty()
+
+private fun List<WebhookEndpoint>.toWebhookJson(): JsonArray = buildJsonArray {
+    forEach { ep ->
+        addJsonObject {
+            put("url", ep.url)
+            put("accessToken", ep.accessToken)
+        }
+    }
 }

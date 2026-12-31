@@ -45,6 +45,11 @@ data class GatewayConfig(
             val element = json.parseToJsonElement(path.readText())
             json.decodeFromJsonElement<GatewayConfig>(element)
         }
+
+        /** 原子写回 gateway 配置（供 webhook 覆盖等运行时变更持久化）。 */
+        fun save(config: GatewayConfig) = withFs {
+            DefaultPaths.config.writeText(json.encodeToString(config))
+        }
     }
 }
 
